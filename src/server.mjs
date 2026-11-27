@@ -1,5 +1,5 @@
 import http from 'node:http';
-import {migrate} from './db.mjs';
+import {migrate,q} from './db.mjs';
 import {dashboard,setupPage,marketingPage} from './ui.mjs';
 import {testShopify,buildOAuthUrl,validOAuthCallback,exchangeCode,registerHotendHubStorefront,cleanupHotendHubScriptTags,registerHotendHubWebhooks,getGrantedAccessScopes,setCustomerEmailMarketingState} from './shopify.mjs';
 import {syncShopifyCore,backfillEmailProductImages,backfillCustomerPhones,backfillOrderPhones,backfillShippingMethods} from './sync.mjs';
