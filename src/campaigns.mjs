@@ -65,6 +65,7 @@ export async function sendCampaignTest(campaignId,to){
 }
 
 export async function processCampaignQueue(limit=30){
+  await q(`UPDATE campaign_recipients cr SET status='SKIPPED',error='Customer not subscribed' FROM customers c WHERE c.id=cr.customer_id AND cr.status='PENDING' AND c.marketing_status<>'SUBSCRIBED'`);
   const rows=(await q(`SELECT cr.*,mc.subject,mc.headline,mc.body_text,mc.cta_text,mc.cta_url
     FROM campaign_recipients cr
     JOIN marketing_campaigns mc ON mc.id=cr.campaign_id
@@ -85,10 +86,6 @@ export async function processCampaignQueue(limit=30){
       await q(`UPDATE campaign_recipients SET status='FAILED',error=$2 WHERE id=$1`,[row.id,String(result.error||'').slice(0,2000)]);failed++;
     }
   }
-  const ids=[...new Set(rows.map(x=>x.campaign_id))];
-  for(const id of ids){
-    const pending=(await q(`SELECT COUNT(*)::int n FROM campaign_recipients WHERE campaign_id=$1 AND status='PENDING'`,[id])).rows[0].n;
-    if(!pending)await q(`UPDATE marketing_campaigns SET status='SENT',sent_at=NOW() WHERE id=$1`,[id]);
-  }
+  await q(`UPDATE marketing_campaigns mc SET status='SENT',sent_at=NOW() WHERE mc.status='SENDING' AND NOT EXISTS (SELECT 1 FROM campaign_recipients cr WHERE cr.campaign_id=mc.id AND cr.status='PENDING')`);
   return {checked:rows.length,sent,failed};
 }
