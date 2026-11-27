@@ -353,7 +353,7 @@ export async function publicTrackingPage({shipment=null,searched=false,order='',
   </div></body></html>`;
 }
 
-export async function customersPage({customers=[],selected=null,stats={total:0,subscribed:0,buyers:0,lifetime_value:0},search='',message=''}) {
+export async function customersPage({customers=[],selected=null,stats={total:0,subscribed:0,buyers:0,lifetime_value:0},search='',message='',csrf=''}) {
   const list=customers.length?customers.map(c=>`
     <a class="customer ${selected?.customer?.id===c.id?'active':''}" href="/customers?id=${c.id}${search?'&q='+encodeURIComponent(search):''}">
       <div class="customer-top"><strong>${esc([c.first_name,c.last_name].filter(Boolean).join(' ')||c.email||'Customer')}</strong><span class="tag ${c.marketing_status==='SUBSCRIBED'?'ok':'neutral'}">${esc(c.marketing_status)}</span></div>
@@ -371,6 +371,10 @@ export async function customersPage({customers=[],selected=null,stats={total:0,s
     const shipments=selected.shipments.length?selected.shipments.map(s=>`<a class="entry link" href="/tracking-admin?id=${s.id}"><strong>${esc(s.order_name||'Shipment')} · ${esc(s.carrier||'Courier')}</strong><div>${esc(s.tracking_number||'')}</div><div class="muted">${esc(trackingLabel(s.status))} · ${esc(s.last_event_at||'')}</div></a>`).join(''):'<div class="muted">No shipments.</div>';
     return `
       <div class="profile-head"><div><h2 style="margin:0">${esc([c.first_name,c.last_name].filter(Boolean).join(' ')||'Customer')}</h2><div class="muted">${esc(c.email||'No email')} · ${esc(c.shopify_customer_id||'')}</div></div><span class="tag ${c.marketing_status==='SUBSCRIBED'?'ok':'neutral'}">${esc(c.marketing_status)}</span></div>
+      <div style="margin-top:16px;padding:14px;border:1px solid #e5e7eb;border-radius:10px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div><strong>Email marketing</strong><div class="muted">${c.marketing_status==='SUBSCRIBED'?'Receiving marketing emails':'Not receiving marketing emails'}. Order and shipping notifications are unaffected.</div></div>
+        ${c.marketing_status==='SUBSCRIBED'?`<form method="post" action="/admin/customers/unsubscribe" onsubmit="return confirm('Unsubscribe this customer from marketing emails?')"><input type="hidden" name="id" value="${esc(c.id)}"><input type="hidden" name="q" value="${esc(search)}"><input type="hidden" name="csrf" value="${esc(csrf)}"><button class="btn" style="background:#fff;color:#b42318;border:1px solid #fda29b" type="submit">Unsubscribe</button></form>`:'<span class="tag neutral">Marketing inactive</span>'}
+      </div>
       <div class="facts"><div><span>Orders</span><strong>${Number(c.total_orders||0)}</strong></div><div><span>Total spent</span><strong>$${Number(c.total_spent||0).toFixed(2)}</strong></div><div><span>Opt-in level</span><strong>${esc(c.marketing_opt_in_level||'—')}</strong></div><div><span>Updated</span><strong>${esc(c.updated_at||'')}</strong></div></div>
       <h3>Orders</h3><div class="tablewrap"><table><thead><tr><th>Order</th><th>Total</th><th>Payment</th><th>Fulfillment</th><th>Date</th></tr></thead><tbody>${orders}</tbody></table></div>
       <h3>Shipments</h3>${shipments}
