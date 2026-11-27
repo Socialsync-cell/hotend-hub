@@ -564,13 +564,39 @@ http.createServer(async(req,res)=>{
     res.writeHead(303,{Location:back+(back.includes('?')?'&':'?')+'message='+encodeURIComponent(String(data.approved)==='true'?'Review approved.':'Review hidden.')});return res.end();
   }
 
+  if(req.method==='POST'&&url.pathname==='/admin/customers/unsubscribe'){
+    const data=new URLSearchParams((await readBody(req,64*1024)).toString('utf8'));
+    const id=String(data.get('id')||'');
+    const token=String(data.get('csrf')||'');
+    const expected=crypto.createHmac('sha256',adminSessionSecret()).update('customer-unsubscribe:'+parseCookies(req).hotend_hub_admin).digest('hex');
+    if(!/^[0-9a-f]{64}$/.test(token)||!crypto.timingSafeEqual(Buffer.from(token),Buffer.from(expected)))return send(res,403,'Invalid request','text/plain');
+    if(!/^[1-9][0-9]{0,14}$/.test(id))return send(res,400,'Invalid customer','text/plain');
+    const back='/customers?id='+encodeURIComponent(id)+'&q='+encodeURIComponent(data.get('q')||'');
+    let message;
+    try{
+      const customer=(await q('SELECT id,shopify_customer_id,marketing_status FROM customers WHERE id=$1',[id])).rows[0];
+      if(!customer)throw new Error('Customer not found');
+      if(customer.shopify_customer_id){
+        const updated=await setCustomerEmailMarketingState(customer.shopify_customer_id,'UNSUBSCRIBED');
+        if(!updated?.id)throw new Error('Shopify did not confirm the update');
+      }
+      await q("UPDATE customers SET marketing_status='UNSUBSCRIBED',updated_at=NOW() WHERE id=$1",[id]);
+      message=customer.shopify_customer_id?'Customer unsubscribed from Hotend Hub and Shopify marketing emails.':'Customer unsubscribed from Hotend Hub marketing emails.';
+    }catch(e){
+      console.error('Customer unsubscribe failed',e.message);
+      message='Unable to confirm unsubscribe. Please retry or check Shopify.';
+    }
+    res.writeHead(303,{Location:back+'&message='+encodeURIComponent(message)});
+    return res.end();
+  }
+
   if(req.method==='GET'&&url.pathname==='/customers'){
     const search=String(url.searchParams.get('q')||'');
     const customers=await listCustomers({search,limit:300});
     const selectedId=Number(url.searchParams.get('id')||0);
     const selected=selectedId?await getCustomerProfile(selectedId):null;
     const stats=await customerStats();
-    return send(res,200,await (await import('./ui.mjs')).customersPage({customers,selected,stats,search,message:url.searchParams.get('message')||''}),'text/html');
+    return send(res,200,await (await import('./ui.mjs')).customersPage({customers,selected,stats,search,csrf:crypto.createHmac('sha256',adminSessionSecret()).update('customer-unsubscribe:'+parseCookies(req).hotend_hub_admin).digest('hex'),message:url.searchParams.get('message')||''}),'text/html');
   }
 
   if(req.method==='GET'&&url.pathname==='/tracking-admin'){
