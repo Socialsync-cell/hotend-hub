@@ -189,22 +189,21 @@ export async function proxyTracking(url){
     }};
   }
 
-  const events=await q(`SELECT status,description,location,event_time
-    FROM shipment_events WHERE shipment_id=$1
-    ORDER BY COALESCE(event_time,created_at) DESC,id DESC`,[ship.id]);
-
-  const history=events.rows.map(e=>String(e.status||'').toUpperCase()==='SUCCESS'?{...e,status:'COURIER_BOOKED_FOR_PICKUP',description:null}:e);
-  const cleanHistory=history.map(e=>({...e,description:/^Shopify fulfillment update$/i.test(String(e.description||'').trim())?null:e.description}));
-  const actual=cleanHistory.find(e=>String(e.status||'').toUpperCase()!=='COURIER_BOOKED_FOR_PICKUP');
-  const status=String(ship.status||'').toUpperCase()==='SUCCESS'?(actual?.status||'COURIER_BOOKED_FOR_PICKUP'):ship.status;
-  const delivered=['DELIVERED','DELIVERY_SUCCESS'].includes(String(status||'').toUpperCase());
-  orderBody.delivered_at=delivered?(history.find(e=>['DELIVERED','DELIVERY_SUCCESS'].includes(String(e.status||'').toUpperCase()))?.event_time||null):null;
-  const live=await liveZappyTracking(ship);
+  // Run independent sources concurrently; do not let an upstream timeout block the app proxy.
+  const within=(promise,ms,fallback)=>new Promise(resolve=>{
+    const timer=setTimeout(()=>resolve(fallback),ms);
+    Promise.resolve(promise).then(value=>{clearTimeout(timer);resolve(value);},()=>{clearTimeout(timer);resolve(fallback);});
+  });
+  const shopifyId=String(orderRow.shopify_order_id||'');
+  const orderGid=/^\d+$/.test(shopifyId)?'gid://shopify/Order/'+shopifyId:shopifyId;
+  console.log('Tracking proxy: verified order, requesting shipment sources');
+  const fallbackPromise=within(liveShopifyShipment(orderGid,ship.tracking_number),3500,null);
+  const live=await within(liveZappyTracking(ship),2200,{state:'unavailable'});
   if(live.state==='live'){
     orderBody.delivered_at=live.parcel.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'Zappy',tracking_checked_at:live.checked_at},order:orderBody}};
   }
-  const fallback=await liveShopifyShipment(orderRow.shopify_order_id,ship.tracking_number);
+  const fallback=await fallbackPromise;
   if(fallback){
     orderBody.delivered_at=fallback.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...fallback,tracking_source:'Shopify carrier events',tracking_checked_at:new Date().toISOString()},order:orderBody}};
