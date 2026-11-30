@@ -3,6 +3,29 @@ const base='https://api.zappy.nz';
 const cache=new Map(), pending=new Map();
 let token='', expiry=0, authPending, nextRequest=0, cooldown=0;
 const statuses={0:'Consignment created',1:'Pickup requested',2:'Courier booked for pickup',3:'Picked up',4:'Delivered',7:'Cancelled',8:'On board',9:'Delivery issue',10:'With partner courier',11:'At depot',13:'Delivery confirmed without scan',14:'Pickup scan pending',15:'Courier booked for pickup',16:'Consignment unpaid',17:'Delivery handed over',18:'Partially delivered','-1':'In transit'};
+export function parseZappyTime(raw){
+  const s=String(raw||'').trim();
+  if(!s)return null;
+  if(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)){
+    const t=Date.parse(s);return Number.isFinite(t)?new Date(t).toISOString():null;
+  }
+  const iso=s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?$/);
+  const nz=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?$/i);
+  if(!iso&&!nz)return null;
+  let y,m,d,h,min,sec,ms=0;
+  if(iso){[,y,m,d,h,min,sec]=iso;ms=Number(('0.'+(iso[7]||'0')))*1000;}
+  else{[,d,m,y,h,min,sec]=nz;if(nz[7])h=Number(h)%12+(nz[7].toLowerCase()==='pm'?12:0);}
+  const t=Date.UTC(+y,+m-1,+d,+h,+min,+(sec||0),ms);
+  if(+m<1||+m>12||+d<1||+d>31||+h>23||+min>59||+(sec||0)>59)return null;
+  const fmt=new Intl.DateTimeFormat('en-NZ',{timeZone:'Pacific/Auckland',timeZoneName:'longOffset'});
+  let date=new Date(t);
+  for(let i=0;i<2;i++){
+    const z=fmt.formatToParts(date).find(p=>p.type==='timeZoneName')?.value.match(/GMT([+-])(\d\d):(\d\d)/);
+    if(!z)return null;
+    date=new Date(t-(z[1]==='+'?1:-1)*(Number(z[2])*60+Number(z[3]))*60000);
+  }
+  return date.toISOString();
+}
 export function parseZappy(data,tracking){
   if(data?.isSuccess!==true||!Array.isArray(data.data?.trackingInfos))return null;
   const ref=String(data.data.carrierTrackingRef||'').trim();
@@ -11,9 +34,7 @@ export function parseZappy(data,tracking){
     const code=Number(e.status);
     if(e.status===null||e.status===''||!Object.hasOwn(statuses,code))return [];
     const raw=String(e.statusTime||'').trim();
-    // Only interpret timestamps carrying an explicit timezone; preserve local date strings as supplied otherwise.
-    const parsed=/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)?Date.parse(raw):NaN;
-    const time=Number.isFinite(parsed)?new Date(parsed).toISOString():null;
+    const time=parseZappyTime(raw);
     return [{status:statuses[code],description:String(e.description||'').trim()||null,location:null,event_time:time,scan_time:raw||null,code}];
   });
   if(!events.length)return null;
@@ -77,7 +98,10 @@ export async function liveZappyTracking(ship){
       if(r.status===401||Number(d.statusCode)===401){token='';expiry=0;throw Error('tracking authorization failed');}
       if(r.status===429||Number(d.statusCode)===429){cooldown=Date.now()+60000;throw Error('tracking rate limited');}
       const returnedRef=String(d.data?.carrierTrackingRef||'').trim();
-      const parcel=r.ok&&(!returnedRef||returnedRef===carrierTracking)?parseZappy(d,tracking):null;
+      const normalizeRef=v=>String(v||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+      const referenceMatches=!!returnedRef&&normalizeRef(returnedRef)===normalizeRef(carrierTracking);
+      const parcel=r.ok&&referenceMatches?parseZappy(d,tracking):null;
+      console.log('Zappy parse diagnostics:',JSON.stringify({referenceMatches,validEvents:parcel?.events?.length||0,statusCodes:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.map(e=>Number(e.status)).filter(Number.isFinite):[],recognizedDates:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.filter(e=>parseZappyTime(e.statusTime)).length:0}));
       console.log('Zappy response summary:',JSON.stringify({http:r.status,success:d.isSuccess===true,code:Number(d.statusCode)||null,events:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.length:null,carrierReferencePresent:!!d.data?.carrierTrackingRef}));
       const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'no_scans'};
       if(cache.size>=500)cache.delete(cache.keys().next().value);
