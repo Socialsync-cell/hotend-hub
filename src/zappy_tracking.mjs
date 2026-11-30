@@ -26,7 +26,7 @@ export function parseZappyTime(raw){
   }
   return date.toISOString();
 }
-export function parseZappy(data,tracking){
+export function parseZappy(data){
   if(data?.isSuccess!==true||!Array.isArray(data.data?.trackingInfos))return null;
   const ref=String(data.data.carrierTrackingRef||'').trim();
   // The supplied reference may be Zappy's own consignment reference.
@@ -83,9 +83,9 @@ export async function liveZappyTracking(ship){
   }catch{}
   if(!/^[A-Za-z0-9-]{5,80}$/.test(tracking))return {state:'unavailable'};
   if(!process.env.ZAPPY_CLIENT_ID||!process.env.ZAPPY_CLIENT_SECRET)return {state:'not_configured'};
-  const hit=cache.get(carrierTracking+'|'+tracking);
-  if(hit&&Date.now()-hit.at<60000)return hit.value;
   const cacheKey=carrierTracking+'|'+tracking;
+  const hit=cache.get(cacheKey);
+  if(hit&&Date.now()-hit.at<60000)return hit.value;
   if(pending.has(cacheKey))return pending.get(cacheKey);
   if(pending.size>=4||Date.now()<cooldown)return {state:'unavailable'};
   const job=(async()=>{
@@ -100,8 +100,7 @@ export async function liveZappyTracking(ship){
       const returnedRef=String(d.data?.carrierTrackingRef||'').trim();
       const normalizeRef=v=>String(v||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
       const referenceMatches=!!returnedRef&&normalizeRef(returnedRef)===normalizeRef(carrierTracking);
-      const parcel=r.ok&&referenceMatches?parseZappy(d,tracking):null;
-      console.log('Zappy parse diagnostics:',JSON.stringify({referenceMatches,validEvents:parcel?.events?.length||0,statusCodes:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.map(e=>Number(e.status)).filter(Number.isFinite):[],recognizedDates:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.filter(e=>parseZappyTime(e.statusTime)).length:0}));
+      const parcel=r.ok&&referenceMatches?parseZappy(d):null;
       console.log('Zappy response summary:',JSON.stringify({http:r.status,success:d.isSuccess===true,code:Number(d.statusCode)||null,events:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.length:null,carrierReferencePresent:!!d.data?.carrierTrackingRef}));
       const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'no_scans'};
       if(cache.size>=500)cache.delete(cache.keys().next().value);

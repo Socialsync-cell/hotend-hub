@@ -15,7 +15,7 @@ import {listChatSessions,getChatSession,replyToChat,setChatClosed} from './chats
 import {getChatSettings,updateChatSettings,chatIntegrationStatus,generateAiReply,saveAiSummary} from './ai_chat.mjs';
 import {verifyWhatsAppWebhook,processWhatsAppWebhook} from './whatsapp.mjs';
 import {listShipments,getShipment,findPublicShipment,trackingStats} from './tracking.mjs';
-import {carrierConfigStatus,registerMissingNzPostWatches,processNzPostWebhook} from './carriers.mjs';
+import {processNzPostWebhook} from './carriers.mjs';
 import {listCustomers,getCustomerProfile,customerStats} from './customers.mjs';
 import {listReviews,setReviewApproved,reviewStats} from './review_admin.mjs';
 import {listAutomationRules,updateAutomationRule,automationRule} from './automations.mjs';
@@ -609,7 +609,7 @@ http.createServer(async(req,res)=>{
     const selectedId=Number(url.searchParams.get('id')||0);
     const selected=selectedId?await getShipment(selectedId):null;
     const stats=await trackingStats();
-    const carrierConfig=carrierConfigStatus();
+    const carrierConfig={zappy:!!(process.env.ZAPPY_CLIENT_ID&&process.env.ZAPPY_CLIENT_SECRET)};
     return send(res,200,await (await import('./ui.mjs')).trackingAdminPage({shipments,selected,stats,carrierConfig,message:url.searchParams.get('message')||''}),'text/html');
   }
 
@@ -743,16 +743,6 @@ http.createServer(async(req,res)=>{
     }
     return send(res,200,setupPage({status,shopify,grantedScopes,message:url.searchParams.get('message')||''}),'text/html');
   }
-  if(req.method==='POST'&&url.pathname==='/admin/register-nzpost-watches'){
-    try{
-      const result=await registerMissingNzPostWatches(200);
-      const msg=result.skipped?'NZ Post tracking API key is not configured.':`NZ Post watches: ${result.registered} registered, ${result.failed} failed.`;
-      res.writeHead(303,{Location:'/tracking-admin?message='+encodeURIComponent(msg)});return res.end();
-    }catch(e){
-      res.writeHead(303,{Location:'/tracking-admin?message='+encodeURIComponent('NZ Post watch registration failed: '+e.message)});return res.end();
-    }
-  }
-
   if(req.method==='POST'&&url.pathname==='/admin/sync-tracking'){
     try{
       const stats=await syncShopifyCore();

@@ -253,7 +253,7 @@ function trackingLabel(status){
   return s?s.replaceAll('_',' ').toLowerCase().replace(/\b\w/g,m=>m.toUpperCase()):'Courier booked for pick up';
 }
 
-export async function trackingAdminPage({shipments=[],selected=null,stats={total:0,active:0,delivered:0},carrierConfig={nzPost:false,freightways:false,aramex:false},message=''}) {
+export async function trackingAdminPage({shipments=[],selected=null,stats={total:0,active:0,delivered:0},carrierConfig={zappy:false},message=''}) {
   const rows=shipments.length?shipments.map(s=>`
     <a class="shipment ${selected?.id===s.id?'active':''}" href="/tracking-admin?id=${s.id}">
       <div class="shiptop"><strong>${esc(s.order_name||s.tracking_number||'Shipment')}</strong><span class="pill">${esc(trackingLabel(s.status))}</span></div>
@@ -275,7 +275,7 @@ export async function trackingAdminPage({shipments=[],selected=null,stats={total
     ${selected.tracking_url?`<p><a class="btn" href="${esc(selected.tracking_url)}" target="_blank" rel="noopener">Open courier tracking</a></p>`:''}
     <h3>Tracking timeline</h3>
     <div class="timeline">
-      ${selected.events?.length?selected.events.map(e=>`<div class="event"><div class="dot"></div><div><strong>${esc(trackingLabel(e.status))}</strong><div>${esc(e.description||'')}</div><div class="muted">${esc(e.location||'')}${e.location?' · ':''}${esc(e.event_time||e.created_at||'')}</div></div></div>`).join(''):'<div class="muted">No detailed courier scan events are available yet. Shopify fulfillment updates will appear here.</div>'}
+      ${selected.events?.length?selected.events.map(e=>`<div class="event"><div class="dot"></div><div><strong>${esc(trackingLabel(e.status))}</strong><div>${esc(e.description||'')}</div><div class="muted">${esc(e.location||'')}${e.location?' · ':''}${esc(e.event_time||e.created_at||'')}</div></div></div>`).join(''):'<div class="muted">No detailed courier scan events are available yet.</div>'}
     </div>
   `:'<div class="empty">Select a shipment from the left.</div>';
 
@@ -287,12 +287,10 @@ export async function trackingAdminPage({shipments=[],selected=null,stats={total
     <div class="panel" style="padding:14px;margin-bottom:16px">
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <form method="post" action="/admin/sync-tracking"><button class="btn" type="submit">Sync Shopify tracking now</button></form>
-        <form method="post" action="/admin/register-nzpost-watches"><button class="btn secondary" type="submit">Register NZ Post live tracking</button></form>
       </div>
       <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
-        <span class="pill">NZ Post API: ${carrierConfig.nzPost?'Ready':'Missing key'}</span>
-        <span class="pill">NZ Couriers/Post Haste API: ${carrierConfig.freightways?'Ready':'Missing credentials'}</span>
-        <span class="pill">Aramex API: ${carrierConfig.aramex?'Ready':'Missing credentials'}</span>
+        <span class="pill">Zappy: ${carrierConfig.zappy?'Configured':'Missing credentials'}</span>
+        <span class="pill">Shopify carrier events: Fallback</span>
       </div>
     </div>
     <div class="layout"><div class="panel sidebar">${rows}</div><div class="panel main">${detail}</div></div>
