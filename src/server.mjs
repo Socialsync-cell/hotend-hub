@@ -40,12 +40,10 @@ setInterval(async()=>{
       ? await processDueReviewRequests(50)
       : {sent:0,failed:0};
     const campaigns=await processCampaignQueue(30);
-    const nzpost=await registerMissingNzPostWatches(100);
     if(abandoned.sent||abandoned.failed)console.log('Abandoned checkout processor',abandoned);
     if(storefrontCarts.sent||storefrontCarts.failed)console.log('Storefront abandoned cart processor',storefrontCarts);
     if(reviews.sent||reviews.failed)console.log('Review request processor',reviews);
     if(campaigns.sent||campaigns.failed)console.log('Campaign processor',campaigns);
-    if(nzpost.registered||nzpost.failed)console.log('NZ Post watch registration',nzpost);
   }catch(e){
     console.error('Marketing background processor failed:',e.message);
   }
@@ -64,6 +62,19 @@ setInterval(async()=>{
 let ready=false,error=null;
 try{await migrate();ready=true;}catch(e){error=e.message;console.error('Hotend Hub startup:',e.message);}
 if(ready){
+  let nzPostRegistrationRunning=false;
+  const refreshNzPostWatches=async()=>{
+    if(nzPostRegistrationRunning)return;
+    nzPostRegistrationRunning=true;
+    try{
+      const result=await registerMissingNzPostWatches(100);
+      if(result.registered||result.failed)console.log('NZ Post watch registration',result);
+    }catch(e){
+      console.error('NZ Post watch registration failed:',e.message);
+    }finally{nzPostRegistrationRunning=false;}
+  };
+  setTimeout(refreshNzPostWatches,5000).unref();
+  setInterval(refreshNzPostWatches,5*60*1000).unref();
   setTimeout(async()=>{
     try{
       try{
