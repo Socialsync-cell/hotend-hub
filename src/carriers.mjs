@@ -48,7 +48,7 @@ export async function registerMissingNzPostWatches(limit=100){
     FROM shipments s LEFT JOIN orders o ON o.id=s.order_id
     WHERE s.tracking_number IS NOT NULL
       AND s.carrier_watch_id IS NULL
-      AND (LOWER(COALESCE(s.carrier,'')) LIKE '%nz post%' OR LOWER(COALESCE(s.carrier,'')) LIKE '%courierpost%')
+      AND (REGEXP_REPLACE(LOWER(COALESCE(s.carrier,'')),'[^a-z0-9]','','g') LIKE '%nzpost%' OR LOWER(COALESCE(s.carrier,'')) LIKE '%courierpost%')
     ORDER BY s.id DESC LIMIT $1`,[Math.max(1,Math.min(500,Number(limit)||100))])).rows;
   const out={checked:rows.length,registered:0,failed:0};
   for(const row of rows){
@@ -64,7 +64,7 @@ function normalizeNzPostEvent(event,message=''){
   if(e==='failed'||/failed|unable to deliver|not delivered|undelivered|delivery attempted/.test(m))return 'DELIVERY_ISSUE';
   if(e==='delivered')return 'DELIVERED';
   if(m.includes('out for delivery'))return 'OUT_FOR_DELIVERY';
-  if(/picked up|collected by courier|courier collected/.test(m))return 'PICKED_UP';
+  if(/picked up|collected from sender|collected from the sender|collected by courier|courier collected/.test(m))return 'PICKED_UP';
   if(e==='moved')return 'IN_TRANSIT';
   if(e==='untracked'||e==='welcome')return 'COURIER_BOOKED_FOR_PICKUP';
   return String(event||'IN_TRANSIT').toUpperCase();
