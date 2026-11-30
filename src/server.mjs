@@ -62,19 +62,7 @@ setInterval(async()=>{
 let ready=false,error=null;
 try{await migrate();ready=true;}catch(e){error=e.message;console.error('Hotend Hub startup:',e.message);}
 if(ready){
-  let nzPostRegistrationRunning=false;
-  const refreshNzPostWatches=async()=>{
-    if(nzPostRegistrationRunning)return;
-    nzPostRegistrationRunning=true;
-    try{
-      const result=await registerMissingNzPostWatches(100);
-      if(result.registered||result.failed)console.log('NZ Post watch registration',result);
-    }catch(e){
-      console.error('NZ Post watch registration failed:',e.message);
-    }finally{nzPostRegistrationRunning=false;}
-  };
-  setTimeout(refreshNzPostWatches,5000).unref();
-  setInterval(refreshNzPostWatches,5*60*1000).unref();
+
   setTimeout(async()=>{
     try{
       try{

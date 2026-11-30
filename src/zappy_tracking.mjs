@@ -46,7 +46,17 @@ async function auth(){
   try{return await authPending;}finally{authPending=null;}
 }
 export async function liveZappyTracking(ship){
-  const tracking=String(ship?.tracking_number||'').trim();
+  let tracking=String(ship?.tracking_number||'').trim();
+  // Prefer an explicit Zappy consignment reference in the stored tracking URL.
+  try{
+    const u=new URL(ship.tracking_url||'');
+    if(u.hostname==='zappy.nz'||u.hostname.endsWith('.zappy.nz')){
+      for(const key of ['consignmentRef','consignmentNumber','consignment','ref','trackingRef']){
+        const v=u.searchParams.get(key);
+        if(v&&/^[A-Za-z0-9-]{5,80}$/.test(v)){tracking=v;break;}
+      }
+    }
+  }catch{}
   if(!/^[A-Za-z0-9-]{5,80}$/.test(tracking))return {state:'unavailable'};
   if(!process.env.ZAPPY_CLIENT_ID||!process.env.ZAPPY_CLIENT_SECRET)return {state:'not_configured'};
   const hit=cache.get(tracking);
@@ -63,6 +73,7 @@ export async function liveZappyTracking(ship){
       if(r.status===401||Number(d.statusCode)===401){token='';expiry=0;throw Error('tracking authorization failed');}
       if(r.status===429||Number(d.statusCode)===429){cooldown=Date.now()+60000;throw Error('tracking rate limited');}
       const parcel=r.ok?parseZappy(d,tracking):null;
+      console.log('Zappy response summary:',JSON.stringify({http:r.status,success:d.isSuccess===true,code:Number(d.statusCode)||null,events:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.length:null,carrierReferencePresent:!!d.data?.carrierTrackingRef}));
       const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'no_scans'};
       if(cache.size>=500)cache.delete(cache.keys().next().value);
       cache.set(tracking,{at:Date.now(),value});

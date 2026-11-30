@@ -203,7 +203,8 @@ export async function proxyTracking(url){
     orderBody.delivered_at=live.parcel.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'Zappy',tracking_checked_at:live.checked_at},order:orderBody}};
   }
-  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:cleanHistory,tracking_source:'last_recorded',tracking_refresh_state:live.state},order:orderBody}};
+  orderBody.delivered_at=null;
+  return {status:200,body:{ok:true,tracking_available:false,shipment:{...ship,status:live.state==='no_scans'?'Awaiting Zappy tracking update':'Zappy tracking temporarily unavailable',delivered_at:null,last_event_at:null,events:[],tracking_source:'Zappy',tracking_refresh_state:live.state},order:orderBody}};
 }
 
 export async function proxyConfig(){
