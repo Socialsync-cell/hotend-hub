@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {liveZappyTracking} from './zappy_tracking.mjs';
+import {liveShopifyShipment} from './shopify_tracking.mjs';
 import {closeChatNowByReference} from './chat_lifecycle.mjs';
 import {q} from './db.mjs';
 import {subscribeMarketingCustomer} from './shopify.mjs';
@@ -110,7 +111,7 @@ export async function proxyTracking(url){
     )=$${params.length}`);
   }
 
-  const orderRow=(await q(`SELECT o.id AS order_id,o.order_name,o.fulfillment_status,o.financial_status,o.total_price,o.currency,o.created_at_shopify,o.shipping_method,o.fulfilled_at
+  const orderRow=(await q(`SELECT o.id AS order_id,o.shopify_order_id,o.order_name,o.fulfillment_status,o.financial_status,o.total_price,o.currency,o.created_at_shopify,o.shipping_method,o.fulfilled_at
     FROM orders o
     LEFT JOIN customers c ON c.id=o.customer_id
     WHERE ${where.join(' AND ')}
@@ -202,6 +203,11 @@ export async function proxyTracking(url){
   if(live.state==='live'){
     orderBody.delivered_at=live.parcel.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'Zappy',tracking_checked_at:live.checked_at},order:orderBody}};
+  }
+  const fallback=await liveShopifyShipment(orderRow.shopify_order_id,ship.tracking_number);
+  if(fallback){
+    orderBody.delivered_at=fallback.delivered_at;
+    return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...fallback,tracking_source:'Shopify carrier events',tracking_checked_at:new Date().toISOString()},order:orderBody}};
   }
   orderBody.delivered_at=null;
   return {status:200,body:{ok:true,tracking_available:false,shipment:{...ship,status:live.state==='no_scans'?'Awaiting Zappy tracking update':'Zappy tracking temporarily unavailable',delivered_at:null,last_event_at:null,events:[],tracking_source:'Zappy',tracking_refresh_state:live.state},order:orderBody}};
