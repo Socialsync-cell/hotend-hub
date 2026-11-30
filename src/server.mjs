@@ -265,7 +265,13 @@ http.createServer(async(req,res)=>{
     if(url.pathname==='/proxy'||url.pathname==='/proxy/config')result=await proxyConfig();
     else if(url.pathname==='/proxy/reviews')result=await proxyReviews(url);
     else if(url.pathname==='/proxy/review-submit')result=await proxySubmitReview(req,url,readBody);
-    else if(url.pathname==='/proxy/tracking')result=await proxyTracking(url);
+    else if(url.pathname==='/proxy/tracking'){
+      try{result=await proxyTracking(url);}
+      catch(e){
+        console.error('Tracking proxy failed:',e?.code||e?.name||'Error');
+        result={status:503,body:{ok:false,message:'Tracking is temporarily unavailable. Please try again shortly.'}};
+      }
+    }
     else if(url.pathname==='/proxy/chat')result=await proxyChat(req,url,readBody);
     else if(url.pathname==='/proxy/subscribe')result=await proxySubscribe(req,url,readBody);
     else if(url.pathname==='/proxy/cart-track')result=await proxyCartTrack(req,url,readBody);
