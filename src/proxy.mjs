@@ -192,8 +192,9 @@ export async function proxyTracking(url){
     FROM shipment_events WHERE shipment_id=$1
     ORDER BY COALESCE(event_time,created_at) DESC,id DESC`,[ship.id]);
 
-  const history=events.rows.map(e=>String(e.status||'').toUpperCase()==='SUCCESS'?{...e,status:'COURIER_BOOKED_FOR_PICKUP',description:'Shopify fulfillment update'}:e);
-  const actual=history.find(e=>String(e.status||'').toUpperCase()!=='COURIER_BOOKED_FOR_PICKUP');
+  const history=events.rows.map(e=>String(e.status||'').toUpperCase()==='SUCCESS'?{...e,status:'COURIER_BOOKED_FOR_PICKUP',description:null}:e);
+  const cleanHistory=history.map(e=>({...e,description:/^Shopify fulfillment update$/i.test(String(e.description||'').trim())?null:e.description}));
+  const actual=cleanHistory.find(e=>String(e.status||'').toUpperCase()!=='COURIER_BOOKED_FOR_PICKUP');
   const status=String(ship.status||'').toUpperCase()==='SUCCESS'?(actual?.status||'COURIER_BOOKED_FOR_PICKUP'):ship.status;
   const delivered=['DELIVERED','DELIVERY_SUCCESS'].includes(String(status||'').toUpperCase());
   orderBody.delivered_at=delivered?(history.find(e=>['DELIVERED','DELIVERY_SUCCESS'].includes(String(e.status||'').toUpperCase()))?.event_time||null):null;
@@ -202,7 +203,7 @@ export async function proxyTracking(url){
     orderBody.delivered_at=live.parcel.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'NZ Post',tracking_checked_at:live.checked_at},order:orderBody}};
   }
-  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:history,tracking_source:'last_recorded',tracking_refresh_state:live.state},order:orderBody}};
+  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:cleanHistory,tracking_source:'last_recorded',tracking_refresh_state:live.state},order:orderBody}};
 }
 
 export async function proxyConfig(){

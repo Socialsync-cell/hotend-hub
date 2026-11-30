@@ -1,90 +1,98 @@
-// Live NZ Post ParcelTrack lookup; credentials remain on the server.
-let token=null, tokenUntil=0, tokenRequest=null;
+// Public tracking page only. No API credentials or private endpoints.
+import puppeteer from 'puppeteer-core';
+import chromium from '@sparticuz/chromium';
 const cache=new Map(), pending=new Map();
+let active=false;
 export function isNzPost(carrier){
   return /nzpost|courierpost|newzealandpost/.test(String(carrier||'').toLowerCase().replace(/[^a-z0-9]/g,''));
 }
 export function classifyScan(value){
-  const s=String(value||'').trim().toLowerCase();
-  if(/not delivered|undelivered|unable to deliver|unsuccessful|failed|delivery attempted|delivery exception/.test(s))return 'Delivery issue';
-  if(/^(delivered|delivery complete|successfully delivered)(?:[.!]?$| to )/.test(s))return 'Delivered';
-  if(/out for delivery|with courier for delivery/.test(s))return 'Out for delivery';
-  if(/collected from (the )?sender|picked up|collected by courier/.test(s))return 'Collected from sender';
-  if(/label created|tracking number allocated|booked for pickup|booked for pick up/.test(s))return 'Courier booked for pickup';
-  return String(value||'').trim()||'Tracking update';
-}
-function timestamp(value){
   const s=String(value||'').trim();
-  if(!s)return null;
-  // NZ Post documents local NZ scan time; preserve explicit offsets when supplied.
-  if(/(?:Z|[+-]\d\d:\d\d)$/i.test(s)){
-    const d=new Date(s);return Number.isFinite(+d)?d.toISOString():null;
-  }
-  if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?$/.test(s))return null;
-  const approx=new Date(s+'Z');
-  if(!Number.isFinite(+approx))return null;
+  if(/^(collected from sender|collected from the sender|picked up|collected by courier)$/i.test(s))return 'Collected from sender';
+  if(/^(delivered|successfully delivered|delivery complete)$/i.test(s))return 'Delivered';
+  if(/^(out for delivery|with courier for delivery)$/i.test(s))return 'Out for delivery';
+  if(/^(in transit|at depot|processed at depot|arrived at depot|departed depot|processing at depot|on its way)$/i.test(s))return s;
+  if(/^(delivery attempted|unable to deliver|delivery exception|delivery unsuccessful)$/i.test(s))return s;
+  if(/^(tracking number allocated to parcel|tracking number allocated|label created|courier booked for pickup|courier booked for pick up|awaiting collection)$/i.test(s))return 'Courier booked for pickup';
+  return null;
+}
+function parseDate(value){
+  const m=String(value||'').match(/(\d{1,2}):(\d{2})\s*(am|pm),?\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})(?:,\s*(.+))?/i);
+  if(!m)return null;
+  const months=['january','february','march','april','may','june','july','august','september','october','november','december'];
+  const month=months.indexOf(m[5].toLowerCase());
+  if(month<0)return null;
+  const hour=Number(m[1])%12+(m[3].toLowerCase()==='pm'?12:0);
+  const local=Date.UTC(Number(m[6]),month,Number(m[4]),hour,Number(m[2]));
   const fmt=new Intl.DateTimeFormat('en-NZ',{timeZone:'Pacific/Auckland',timeZoneName:'longOffset'});
-  let d=approx;
+  let d=new Date(local);
   for(let i=0;i<2;i++){
     const offset=fmt.formatToParts(d).find(p=>p.type==='timeZoneName')?.value||'';
-    const m=offset.match(/GMT([+-])(\d\d):(\d\d)/);
-    if(!m)return null;
-    d=new Date(+approx-(m[1]==='+'?1:-1)*(Number(m[2])*60+Number(m[3]))*60000);
+    const z=offset.match(/GMT([+-])(\d\d):(\d\d)/);
+    if(!z)return null;
+    d=new Date(local-(z[1]==='+'?1:-1)*(Number(z[2])*60+Number(z[3]))*60000);
   }
-  return d.toISOString();
+  return {event_time:d.toISOString(),location:m[7]?.trim()||null};
 }
-export function parseParcelTrack(payload,tracking){
-  if(payload?.success!==true)return null;
-  const result=Array.isArray(payload.results)?payload.results.find(x=>String(x.tracking_reference)===tracking):payload.results;
-  if(!result||String(result.tracking_reference||'')!==tracking||!Array.isArray(result.tracking_events))return null;
-  const events=result.tracking_events.map(e=>({
-    status:classifyScan(e.status_description),
-    description:String(e.status_description||'Tracking update'),
-    location:typeof e.location==='string'?e.location:null,
-    event_time:timestamp(e.event_datetime)
-  })).filter(e=>e.event_time).sort((a,b)=>Date.parse(b.event_time)-Date.parse(a.event_time));
+export function parseTrackingText(text,tracking){
+  const lines=String(text||'').split(/\n/).map(s=>s.trim()).filter(Boolean);
+  const index=lines.findIndex(s=>s===tracking);
+  if(index<0)return null;
+  const events=[];
+  let estimated_delivery=null;
+  for(let i=index+1;i<Math.min(lines.length,index+100);i++){
+    if(/^\d{15,}$/.test(lines[i])&&lines[i]!==tracking)break;
+    const eta=lines[i].match(/^Estimated delivery\s+(\d{1,2}\/\d{1,2}\/\d{4})$/i);
+    if(eta)estimated_delivery=eta[1];
+    const status=classifyScan(lines[i]);
+    if(!status)continue;
+    const date=parseDate(lines[i+1]);
+    if(!date)continue;
+    const description=lines[i+2]||'';
+    events.push({status,...date,description:/^(your parcel|the parcel|we have|we couldn't|we could not|this parcel)/i.test(description)?description:null});
+  }
+  events.sort((a,b)=>Date.parse(b.event_time)-Date.parse(a.event_time));
   if(!events.length)return null;
-  return {status:events[0].status,last_event_at:events[0].event_time,delivered_at:events[0].status==='Delivered'?events[0].event_time:null,events};
-}
-async function getToken(){
-  if(token&&Date.now()<tokenUntil)return token;
-  if(tokenRequest)return tokenRequest;
-  tokenRequest=(async()=>{
-    const body=new URLSearchParams({grant_type:'client_credentials',client_id:process.env.NZPOST_CLIENT_ID||'',client_secret:process.env.NZPOST_CLIENT_SECRET||''});
-    const res=await fetch('https://oauth.nzpost.co.nz/as/token.oauth2',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,signal:AbortSignal.timeout(5000),redirect:'error'});
-    if(!res.ok)throw Error('NZ Post token HTTP '+res.status);
-    const data=await res.json();
-    if(typeof data.access_token!=='string'||!data.access_token)throw Error('NZ Post token missing');
-    token=data.access_token;tokenUntil=Date.now()+Math.max(0,Number(data.expires_in||300)-30)*1000;
-    return token;
-  })();
-  try{return await tokenRequest;}finally{tokenRequest=null;}
+  return {status:events[0].status,last_event_at:events[0].event_time,delivered_at:events[0].status==='Delivered'?events[0].event_time:null,estimated_delivery,events};
 }
 export async function liveNzPostTracking(ship){
   if(!isNzPost(ship?.carrier))return {state:'not_applicable'};
   const tracking=String(ship.tracking_number||'').trim();
   if(!/^[A-Za-z0-9]{8,40}$/.test(tracking))return {state:'unavailable'};
-  if(!process.env.NZPOST_CLIENT_ID||!process.env.NZPOST_CLIENT_SECRET)return {state:'not_configured'};
   const hit=cache.get(tracking);
-  if(hit&&Date.now()-hit.at<60000)return hit.value;
+  if(hit&&Date.now()-hit.at<120000)return hit.value;
   if(pending.has(tracking))return pending.get(tracking);
-  if(pending.size>=10)return {state:'unavailable'};
+  if(active)return {state:'unavailable'};
+  active=true;
   const job=(async()=>{
+    let browser;
     try{
-      const access=await getToken();
-      const res=await fetch('https://api.nzpost.co.nz/parceltrack/3.0/parcels/'+encodeURIComponent(tracking),{headers:{Authorization:'Bearer '+access,Accept:'application/json'},signal:AbortSignal.timeout(6000),redirect:'error'});
-      if(res.status===401){token=null;tokenUntil=0;}
-      if(!res.ok)throw Error('ParcelTrack HTTP '+res.status);
-      const parcel=parseParcelTrack(await res.json(),tracking);
-      const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'no_scans'};
+      browser=await puppeteer.launch({args:chromium.args,executablePath:await chromium.executablePath(),headless:true,timeout:12000});
+      const page=await browser.newPage();
+      await page.setRequestInterception(true);
+      page.on('request',req=>{
+        if(['image','font','media'].includes(req.resourceType()))req.abort().catch(()=>{});
+        else req.continue().catch(()=>{});
+      });
+      await page.goto('https://www.nzpost.co.nz/tools/tracking?trackid='+encodeURIComponent(tracking),{waitUntil:'domcontentloaded',timeout:12000});
+      const u=new URL(page.url());
+      if(u.hostname!=='www.nzpost.co.nz'&&u.hostname!=='nzpost.co.nz')return {state:'unavailable'};
+      let parcel=null;
+      for(let i=0;i<10;i++){
+        const body=await page.evaluate(()=>document.body?.innerText||'');
+        parcel=parseTrackingText(body,tracking);
+        if(parcel)break;
+        await new Promise(r=>setTimeout(r,650));
+      }
+      const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'unavailable'};
       if(cache.size>=500)cache.delete(cache.keys().next().value);
       cache.set(tracking,{at:Date.now(),value});
       return value;
     }catch(e){
-      console.warn('NZ Post live lookup unavailable:',String(e.message||'lookup failed'));
+      console.warn('NZ Post public tracking lookup unavailable:',e.name||'Error');
       return {state:'unavailable'};
-    }
+    }finally{if(browser)await browser.close().catch(()=>{});}
   })();
   pending.set(tracking,job);
-  try{return await job;}finally{pending.delete(tracking);}
+  try{return await job;}finally{pending.delete(tracking);active=false;}
 }
