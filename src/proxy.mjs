@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import {liveNzPostTracking} from './nzpost_live.mjs';
 import {closeChatNowByReference} from './chat_lifecycle.mjs';
 import {q} from './db.mjs';
 import {subscribeMarketingCustomer} from './shopify.mjs';
@@ -196,7 +197,12 @@ export async function proxyTracking(url){
   const status=String(ship.status||'').toUpperCase()==='SUCCESS'?(actual?.status||'COURIER_BOOKED_FOR_PICKUP'):ship.status;
   const delivered=['DELIVERED','DELIVERY_SUCCESS'].includes(String(status||'').toUpperCase());
   orderBody.delivered_at=delivered?(history.find(e=>['DELIVERED','DELIVERY_SUCCESS'].includes(String(e.status||'').toUpperCase()))?.event_time||null):null;
-  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:history},order:orderBody}};
+  const live=await liveNzPostTracking(ship);
+  if(live.state==='live'){
+    orderBody.delivered_at=live.parcel.delivered_at;
+    return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'NZ Post',tracking_checked_at:live.checked_at},order:orderBody}};
+  }
+  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:history,tracking_source:'last_recorded',tracking_refresh_state:live.state},order:orderBody}};
 }
 
 export async function proxyConfig(){
