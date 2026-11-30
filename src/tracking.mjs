@@ -3,10 +3,12 @@ import {q} from './db.mjs';
 export function normalizeTrackingStatus(status){
   const s=String(status||'').trim().toUpperCase();
   if(!s)return 'Courier booked for pick up';
-  if(['SUCCESS','DELIVERED','DELIVERY_SUCCESS'].includes(s))return 'Delivered';
+  if(['DELIVERED','DELIVERY_SUCCESS'].includes(s))return 'Delivered';
   if(s.includes('OUT_FOR_DELIVERY')||s.includes('OUT FOR DELIVERY'))return 'Out for delivery';
   if(s.includes('IN_TRANSIT')||s.includes('IN TRANSIT')||s.includes('TRANSIT'))return 'In transit';
   if(s.includes('ATTEMPT'))return 'Delivery attempted';
+  if(['PICKED_UP','COLLECTED'].includes(s))return 'Picked up';
+  if(s==='SUCCESS')return 'Courier booked for pick up';
   if(s.includes('PICKUP')||s.includes('BOOKED')||s.includes('PENDING')||s.includes('OPEN'))return 'Courier booked for pick up';
   if(s.includes('FAIL')||s.includes('EXCEPTION')||s.includes('HOLD'))return 'Delivery issue';
   return s.replaceAll('_',' ').toLowerCase().replace(/\b\w/g,m=>m.toUpperCase());
@@ -71,8 +73,8 @@ export async function findPublicShipment({order,email,phone}){
 export async function trackingStats(){
   const r=(await q(`SELECT
     COUNT(*)::int total,
-    COUNT(*) FILTER (WHERE delivered_at IS NOT NULL OR UPPER(status)='SUCCESS')::int delivered,
-    COUNT(*) FILTER (WHERE delivered_at IS NULL AND UPPER(status)<>'SUCCESS')::int active
+    COUNT(*) FILTER (WHERE UPPER(status) IN ('DELIVERED','DELIVERY_SUCCESS'))::int delivered,
+    COUNT(*) FILTER (WHERE UPPER(COALESCE(status,'')) NOT IN ('DELIVERED','DELIVERY_SUCCESS'))::int active
     FROM shipments`)).rows[0];
   return r;
 }

@@ -8,7 +8,7 @@ export async function dashboard(){
     q(`SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE marketing_status='SUBSCRIBED')::int subscribed,COALESCE(SUM(total_spent),0)::numeric(14,2) value FROM customers`),
     q(`SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE created_at_shopify>=NOW()-INTERVAL '30 days')::int last30,COALESCE(SUM(total_price) FILTER (WHERE created_at_shopify>=NOW()-INTERVAL '30 days'),0)::numeric(14,2) revenue30 FROM orders`),
     q(`SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE closed_at IS NULL)::int open FROM chat_sessions`),
-    q(`SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE delivered_at IS NULL AND UPPER(status)<>'SUCCESS')::int active,COUNT(*) FILTER (WHERE delivered_at IS NOT NULL OR UPPER(status)='SUCCESS')::int delivered FROM shipments`),
+    q(`SELECT COUNT(*)::int total,COUNT(*) FILTER (WHERE UPPER(COALESCE(status,'')) NOT IN ('DELIVERED','DELIVERY_SUCCESS'))::int active,COUNT(*) FILTER (WHERE UPPER(status) IN ('DELIVERED','DELIVERY_SUCCESS'))::int delivered FROM shipments`),
     q(`SELECT COUNT(*) FILTER (WHERE status='SENT')::int sent,COUNT(*) FILTER (WHERE status='FAILED')::int failed,COUNT(*) FILTER (WHERE status='QUEUED')::int queued FROM email_deliveries`),
     q(`SELECT COUNT(*) FILTER (WHERE recovered=FALSE)::int open,COUNT(*) FILTER (WHERE recovered=TRUE)::int recovered FROM abandoned_checkouts`),
     q(`SELECT COUNT(*)::int total,COALESCE(ROUND(AVG(rating)::numeric,2),0)::numeric(4,2) avg_rating FROM product_reviews WHERE approved=TRUE`),

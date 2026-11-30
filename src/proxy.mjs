@@ -148,18 +148,18 @@ export async function proxyTracking(url){
       ok:true,
       tracking_available:true,
       local_delivery:true,
-      message:fulfilled?'Order was delivered by Hotend team.':'Your order is scheduled for local delivery by Hotend team.',
+      message:'Your order is scheduled for local delivery by Hotend team.',
       shipment:{
         id:null,
         carrier:'Hotend team',
         tracking_number:null,
         tracking_url:null,
-        status:fulfilled?'DELIVERED_BY_HOTEND_TEAM':'LOCAL_DELIVERY',
+        status:'LOCAL_DELIVERY',
         last_event_at:null,
-        delivered_at:fulfilled?(orderRow.fulfilled_at||new Date().toISOString()):null,
+        delivered_at:null,
         events:[{
-          status:fulfilled?'DELIVERED_BY_HOTEND_TEAM':'LOCAL_DELIVERY',
-          description:fulfilled?'Order was delivered by Hotend team.':'Your order is scheduled for local delivery by Hotend team.',
+          status:'LOCAL_DELIVERY',
+          description:'Your order is scheduled for local delivery by Hotend team.',
           location:'Hamilton',
           event_time:fulfilled?(orderRow.fulfilled_at||null):null
         }]
@@ -191,12 +191,12 @@ export async function proxyTracking(url){
     FROM shipment_events WHERE shipment_id=$1
     ORDER BY COALESCE(event_time,created_at) DESC,id DESC`,[ship.id]);
 
-  orderBody.delivered_at=ship.delivered_at
-    || (String(ship.status||'').toUpperCase()==='SUCCESS' ? (ship.last_event_at||events.rows[0]?.event_time||orderRow.fulfilled_at||null) : null)
-    || orderRow.fulfilled_at
-    || null;
-
-  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,events:events.rows},order:orderBody}};
+  const history=events.rows.map(e=>String(e.status||'').toUpperCase()==='SUCCESS'?{...e,status:'COURIER_BOOKED_FOR_PICKUP',description:'Shopify fulfillment update'}:e);
+  const actual=history.find(e=>String(e.status||'').toUpperCase()!=='COURIER_BOOKED_FOR_PICKUP');
+  const status=String(ship.status||'').toUpperCase()==='SUCCESS'?(actual?.status||'COURIER_BOOKED_FOR_PICKUP'):ship.status;
+  const delivered=['DELIVERED','DELIVERY_SUCCESS'].includes(String(status||'').toUpperCase());
+  orderBody.delivered_at=delivered?(history.find(e=>['DELIVERED','DELIVERY_SUCCESS'].includes(String(e.status||'').toUpperCase()))?.event_time||null):null;
+  return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,status,delivered_at:orderBody.delivered_at,events:history},order:orderBody}};
 }
 
 export async function proxyConfig(){

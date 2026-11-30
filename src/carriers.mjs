@@ -61,9 +61,10 @@ export async function registerMissingNzPostWatches(limit=100){
 function normalizeNzPostEvent(event,message=''){
   const e=String(event||'').toLowerCase();
   const m=String(message||'').toLowerCase();
-  if(e==='delivered'||m.includes('delivered')||m.includes('delivery complete'))return 'DELIVERED';
-  if(e==='failed'||m.includes('failed')||m.includes('unable to deliver'))return 'DELIVERY_ISSUE';
+  if(e==='failed'||/failed|unable to deliver|not delivered|undelivered|delivery attempted/.test(m))return 'DELIVERY_ISSUE';
+  if(e==='delivered')return 'DELIVERED';
   if(m.includes('out for delivery'))return 'OUT_FOR_DELIVERY';
+  if(/picked up|collected by courier|courier collected/.test(m))return 'PICKED_UP';
   if(e==='moved')return 'IN_TRANSIT';
   if(e==='untracked'||e==='welcome')return 'COURIER_BOOKED_FOR_PICKUP';
   return String(event||'IN_TRANSIT').toUpperCase();
@@ -92,7 +93,7 @@ export async function processNzPostWebhook({url,rawBody}){
   await q(`UPDATE shipments SET status=$2,last_event_at=$3,
     delivered_at=CASE WHEN $2='DELIVERED' THEN COALESCE(delivered_at,$3) ELSE delivered_at END,
     carrier_sync_status='WATCHING',carrier_last_sync_at=NOW(),carrier_error=NULL
-    WHERE id=$1`,[shipment.id,status,eventTime]);
+    WHERE id=$1 AND (last_event_at IS NULL OR last_event_at<=$3 OR status='SUCCESS')`,[shipment.id,status,eventTime]);
 
   return {status:200,body:'OK'};
 }

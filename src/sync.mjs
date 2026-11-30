@@ -58,16 +58,16 @@ export async function syncShopifyCore(){
             ON CONFLICT(carrier,tracking_number) DO UPDATE SET
               order_id=EXCLUDED.order_id,
               tracking_url=COALESCE(EXCLUDED.tracking_url,shipments.tracking_url),
-              status=EXCLUDED.status,
-              last_event_at=EXCLUDED.last_event_at
+              status=CASE WHEN shipments.status='SUCCESS' THEN EXCLUDED.status ELSE shipments.status END,
+              last_event_at=CASE WHEN shipments.status='SUCCESS' THEN EXCLUDED.last_event_at ELSE COALESCE(shipments.last_event_at,EXCLUDED.last_event_at) END
             RETURNING id,status`,[
-            orderId,carrier,trackingNumber,info.url||null,fulfillment.status||'COURIER_BOOKED_FOR_PICKUP',fulfillment.updatedAt||null
+            orderId,carrier,trackingNumber,info.url||null,'COURIER_BOOKED_FOR_PICKUP',fulfillment.updatedAt||null
           ])).rows[0];
           if(!previous||previous.status!==savedShipment.status){
             await q(`INSERT INTO shipment_events(shipment_id,status,description,event_time,raw)
               VALUES($1,$2,$3,$4,$5::jsonb)`,[
               savedShipment.id,savedShipment.status,
-              savedShipment.status==='SUCCESS'?'Delivered':'Shopify fulfillment update',
+              'Shopify fulfillment update',
               fulfillment.updatedAt||new Date().toISOString(),
               JSON.stringify({source:'shopify',fulfillment_id:fulfillment.id||null})
             ]);
@@ -131,24 +131,24 @@ async function saveOrder(o){
         ON CONFLICT(carrier,tracking_number) DO UPDATE SET
           order_id=EXCLUDED.order_id,
           tracking_url=COALESCE(EXCLUDED.tracking_url,shipments.tracking_url),
-          status=EXCLUDED.status,
-          last_event_at=EXCLUDED.last_event_at,
-          delivered_at=COALESCE(EXCLUDED.delivered_at,shipments.delivered_at)
+          status=CASE WHEN shipments.status='SUCCESS' THEN EXCLUDED.status ELSE shipments.status END,
+          last_event_at=CASE WHEN shipments.status='SUCCESS' THEN EXCLUDED.last_event_at ELSE COALESCE(shipments.last_event_at,EXCLUDED.last_event_at) END,
+          delivered_at=CASE WHEN shipments.status='SUCCESS' THEN NULL ELSE shipments.delivered_at END
         RETURNING id,status`,[
         orderId,
         carrier,
         trackingNumber,
         info.url||null,
-        fulfillment.status||'COURIER_BOOKED_FOR_PICKUP',
+        'COURIER_BOOKED_FOR_PICKUP',
         fulfillment.updatedAt||null,
-        fulfillment.status==='SUCCESS'?(fulfillment.updatedAt||new Date().toISOString()):null
+        null
       ])).rows[0];
       if(!previous||previous.status!==savedShipment.status){
         await q(`INSERT INTO shipment_events(shipment_id,status,description,event_time,raw)
           VALUES($1,$2,$3,$4,$5::jsonb)`,[
           savedShipment.id,
           savedShipment.status,
-          savedShipment.status==='SUCCESS'?'Delivered':'Shopify fulfillment update',
+          'Shopify fulfillment update',
           fulfillment.updatedAt||new Date().toISOString(),
           JSON.stringify({source:'shopify',fulfillment_id:fulfillment.id||null})
         ]);
