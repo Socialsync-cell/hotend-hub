@@ -25,7 +25,7 @@ export function campaignHtml(c,customerId){
     ${c.content_format==='html'?cleanCampaignHtml(c.body_text):c.body_text?'<div style="color:#657d7a;font-size:12px;line-height:1.65;white-space:pre-wrap">'+esc(c.body_text)+'</div>':''}
     ${c.cta_text&&c.cta_url?'<p style="margin:24px 0;text-align:center"><a href="'+esc(c.cta_url)+'" style="display:inline-block;background:#1c3a52;color:#ffffff;text-decoration:none;padding:12px 28px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:.5px">'+esc(c.cta_text)+'</a></p>':''}
     <div style="background:#f5f7f7;border:1px solid #d7dfdf;border-left:5px solid #3fc2c2;padding:12px 14px;margin-top:18px;color:#718581;font-size:9px;line-height:1.55">You're receiving this because you subscribed to Hotend marketing emails. <a href="${esc(unsub)}" style="color:#1c3a52">Unsubscribe</a>.</div>
-  `);
+  `,{fullWidth:c.content_format==='html'});
 }
 
 function campaignFields(data){

@@ -74,13 +74,13 @@ export function brandEmailFooter(){
   </table>`;
 }
 
-export function wrapHotendEmail(content){
-  return `<!doctype html><html><body style="margin:0!important;padding:0!important;background:#f4f6f6;font-family:Arial,Helvetica,sans-serif;color:#1c3a52">
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f4f6f6;padding:22px 10px">
+export function wrapHotendEmail(content,{fullWidth=false}={}){
+  return `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="x-apple-disable-message-reformatting"></head><body style="margin:0!important;padding:0!important;background:#f4f6f6;font-family:Arial,Helvetica,sans-serif;color:#1c3a52">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background:#f4f6f6;padding:${fullWidth?'0':'22px 10px'}">
       <tr><td align="center">
         <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:700px;background:#ffffff;margin:0 auto">
           <tr><td>${brandEmailHeader()}</td></tr>
-          <tr><td style="padding:20px 28px 24px">${content}</td></tr>
+          <tr><td style="padding:${fullWidth?'0':'20px 28px 24px'}">${content}</td></tr>
           <tr><td>${brandEmailFooter()}</td></tr>
         </table>
       </td></tr>
