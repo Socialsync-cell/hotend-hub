@@ -496,3 +496,5 @@ CREATE TABLE IF NOT EXISTS whatsapp_delivery_events (
 CREATE INDEX IF NOT EXISTS whatsapp_delivery_events_session_idx ON whatsapp_delivery_events(session_id,received_at DESC);
 
 ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS content_format TEXT NOT NULL DEFAULT 'text';
+
+ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;

@@ -28,7 +28,7 @@ export function campaignHtml(c,customerId){
   `);
 }
 
-export async function createCampaign(data){
+function campaignFields(data){
   const name=String(data.name||'').trim();
   const subject=String(data.subject||'').trim();
   if(!name||!subject||!String(data.body_text||'').trim())throw new Error('Campaign name, subject and message are required');
@@ -36,13 +36,26 @@ export async function createCampaign(data){
   const format=data.content_format==='html'?'html':'text';
   const body=format==='html'?cleanCampaignHtml(data.body_text):String(data.body_text||'').trim();
   if(!body.trim())throw new Error('Email content is empty after sanitization');
-  const r=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,content_format,status)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'DRAFT') RETURNING *`,[
-    name,subject,String(data.preheader||'').trim()||null,String(data.headline||'').trim()||null,
-    body,String(data.cta_text||'').trim()||null,
-    String(data.cta_url||'').trim()||null,String(data.image_url||'').trim()||null,format
-  ]);
+  return [name,subject,String(data.preheader||'').trim()||null,String(data.headline||'').trim()||null,body,String(data.cta_text||'').trim()||null,String(data.cta_url||'').trim()||null,String(data.image_url||'').trim()||null,format];
+}
+
+export async function createCampaign(data){
+  const r=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,content_format,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'DRAFT') RETURNING *`,campaignFields(data));
   return r.rows[0];
+}
+
+export async function updateCampaign(id,data){
+  const result=await q(`UPDATE marketing_campaigns SET name=$1,subject=$2,preheader=$3,headline=$4,body_text=$5,cta_text=$6,cta_url=$7,image_url=$8,content_format=$9 WHERE id=$10 AND status='DRAFT' AND deleted_at IS NULL RETURNING id`,[...campaignFields(data),id]);
+  if(!result.rows.length)throw new Error('Only active drafts can be edited. Duplicate a sent campaign to reuse it.');
+}
+export async function deleteCampaign(id){
+  const result=await q(`UPDATE marketing_campaigns SET deleted_at=NOW() WHERE id=$1 AND status<>'SENDING' AND deleted_at IS NULL RETURNING id`,[id]);
+  if(!result.rows.length)throw new Error('Campaign not found or currently sending.');
+}
+export async function duplicateCampaign(id){
+  const result=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,content_format,status) SELECT name||' (copy)',subject,preheader,headline,body_text,cta_text,cta_url,image_url,content_format,'DRAFT' FROM marketing_campaigns WHERE id=$1 AND deleted_at IS NULL RETURNING id`,[id]);
+  if(!result.rows.length)throw new Error('Campaign not found.');
+  return result.rows[0].id;
 }
 
 export async function listCampaigns(){
@@ -53,24 +66,26 @@ export async function listCampaigns(){
     COUNT(cr.id) FILTER (WHERE cr.status='PENDING')::int pending_count
     FROM marketing_campaigns mc
     LEFT JOIN campaign_recipients cr ON cr.campaign_id=mc.id
+    WHERE mc.deleted_at IS NULL
     GROUP BY mc.id
     ORDER BY mc.id DESC LIMIT 100`)).rows;
 }
 
 export async function queueCampaign(campaignId){
-  const campaign=(await q(`SELECT * FROM marketing_campaigns WHERE id=$1 LIMIT 1`,[campaignId])).rows[0];
-  if(!campaign||campaign.status!=='DRAFT')throw new Error('Only draft campaigns can be launched');
   if(!(process.env.APP_SECRET||process.env.SHOPIFY_CLIENT_SECRET))throw new Error('Unsubscribe signing secret is missing');
-  await q(`INSERT INTO campaign_recipients(campaign_id,customer_id,email)
-    SELECT $1,id,email FROM customers
-    WHERE marketing_status='SUBSCRIBED' AND email IS NOT NULL AND email<>''
-    ON CONFLICT(campaign_id,customer_id) DO NOTHING`,[campaignId]);
-  await q(`UPDATE marketing_campaigns SET status='SENDING' WHERE id=$1`,[campaignId]);
+  const result=await q(`WITH launched AS (
+    UPDATE marketing_campaigns SET status='SENDING' WHERE id=$1 AND status='DRAFT' AND deleted_at IS NULL RETURNING id
+  ), queued AS (
+    INSERT INTO campaign_recipients(campaign_id,customer_id,email)
+    SELECT l.id,c.id,c.email FROM launched l CROSS JOIN customers c WHERE c.marketing_status='SUBSCRIBED' AND c.email IS NOT NULL AND c.email<>''
+    ON CONFLICT(campaign_id,customer_id) DO NOTHING RETURNING id
+  ) SELECT id FROM launched`,[campaignId]);
+  if(!result.rows.length)throw new Error('Only active draft campaigns can be launched');
   return true;
 }
 
 export async function sendCampaignTest(campaignId,to){
-  const campaign=(await q(`SELECT * FROM marketing_campaigns WHERE id=$1 LIMIT 1`,[campaignId])).rows[0];
+  const campaign=(await q(`SELECT * FROM marketing_campaigns WHERE id=$1 AND deleted_at IS NULL LIMIT 1`,[campaignId])).rows[0];
   if(!campaign)throw new Error('Campaign not found');
   return sendEmail({
     campaignId:campaign.id,emailType:'CAMPAIGN_TEST',to,

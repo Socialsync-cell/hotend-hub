@@ -9,7 +9,7 @@ import {processShopifyWebhook} from './webhooks.mjs';
 import {emailConfigStatus,recentEmailDeliveries,emailPreviewHtml} from './email.mjs';
 import {syncAbandonedCheckouts,processDueAbandonedEmails,processDueStorefrontCartEmails,abandonedStats} from './abandoned.mjs';
 import {renderReviewForm,submitReviewForm,processDueReviewRequests,reviewAutomationStats,renderReviewStartPage,beginVerifiedProductReview,getReviewPhoto} from './reviews.mjs';
-import {createCampaign,listCampaigns,queueCampaign,sendCampaignTest,processCampaignQueue} from './campaigns.mjs';
+import {createCampaign,updateCampaign,deleteCampaign,duplicateCampaign,listCampaigns,queueCampaign,sendCampaignTest,processCampaignQueue} from './campaigns.mjs';
 import {listPopups,updatePopup,togglePopup,deletePopup} from './popups.mjs';
 import {listChatSessions,getChatSession,replyToChat,setChatClosed} from './chats.mjs';
 import {getChatSettings,updateChatSettings,chatIntegrationStatus,generateAiReply,saveAiSummary} from './ai_chat.mjs';
@@ -449,6 +449,19 @@ http.createServer(async(req,res)=>{
     return send(res,200,emailPreviewHtml(url.searchParams.get('type')||'welcome'),'text/html');
   }
 
+  if(req.method==='POST'&&['/marketing/campaign/update','/marketing/campaign/delete','/marketing/campaign/duplicate'].includes(url.pathname)){
+    const data=Object.fromEntries(new URLSearchParams((await readBody(req,1024*1024)).toString('utf8')).entries());
+    if(data.csrf!==crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'))return send(res,403,'Invalid campaign request','text/plain');
+    const id=Number(data.campaign_id);
+    let message,edit='';
+    try{
+      if(!Number.isSafeInteger(id)||id<1)throw new Error('Invalid campaign ID');
+      if(url.pathname.endsWith('/update')){await updateCampaign(id,data);message='Campaign changes saved.';}
+      else if(url.pathname.endsWith('/delete')){await deleteCampaign(id);message='Campaign deleted. Delivery history retained.';}
+      else{edit=String(await duplicateCampaign(id));message='Campaign duplicated as a new draft.';}
+    }catch(e){message='Campaign action failed: '+e.message;if(url.pathname.endsWith('/update'))edit=String(id);}
+    res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent(message)+(edit?'&edit='+encodeURIComponent(edit)+'#campaign-editor':'')});return res.end();
+  }
   if(req.method==='POST'&&url.pathname==='/marketing/campaign/create'){
     const raw=(await readBody(req,256*1024)).toString('utf8');
     const data=Object.fromEntries(new URLSearchParams(raw).entries());
@@ -728,7 +741,7 @@ http.createServer(async(req,res)=>{
   if(req.method==='GET'&&url.pathname==='/marketing'){
     const emailConfig=emailConfigStatus();
     const recentDeliveries=await recentEmailDeliveries(100);
-    return send(res,200,await marketingPage({emailConfig,recentDeliveries,csrf:crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'),message:url.searchParams.get('message')||''}),'text/html');
+    return send(res,200,await marketingPage({emailConfig,recentDeliveries,editId:url.searchParams.get('edit')||'',csrf:crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'),message:url.searchParams.get('message')||''}),'text/html');
   }
 
   if(req.method==='GET'&&url.pathname==='/setup'){
