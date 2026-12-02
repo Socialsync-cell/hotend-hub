@@ -20,7 +20,8 @@ function campaignHtml(c,customerId){
 export async function createCampaign(data){
   const name=String(data.name||'').trim();
   const subject=String(data.subject||'').trim();
-  if(!name||!subject)throw new Error('Campaign name and subject are required');
+  if(!name||!subject||!String(data.body_text||'').trim())throw new Error('Campaign name, subject and message are required');
+  if(data.cta_url&&!/^https?:\/\//i.test(data.cta_url))throw new Error('Button URL must use HTTP or HTTPS');
   const r=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,status)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT') RETURNING *`,[
     name,subject,String(data.preheader||'').trim()||null,String(data.headline||'').trim()||null,
@@ -44,7 +45,8 @@ export async function listCampaigns(){
 
 export async function queueCampaign(campaignId){
   const campaign=(await q(`SELECT * FROM marketing_campaigns WHERE id=$1 LIMIT 1`,[campaignId])).rows[0];
-  if(!campaign)throw new Error('Campaign not found');
+  if(!campaign||campaign.status!=='DRAFT')throw new Error('Only draft campaigns can be launched');
+  if(!(process.env.APP_SECRET||process.env.SHOPIFY_CLIENT_SECRET))throw new Error('Unsubscribe signing secret is missing');
   await q(`INSERT INTO campaign_recipients(campaign_id,customer_id,email)
     SELECT $1,id,email FROM customers
     WHERE marketing_status='SUBSCRIBED' AND email IS NOT NULL AND email<>''
@@ -74,6 +76,8 @@ export async function processCampaignQueue(limit=30){
     ORDER BY cr.id ASC LIMIT $1`,[Math.max(1,Math.min(100,Number(limit)||30))])).rows;
   let sent=0,failed=0;
   for(const row of rows){
+    const eligible=(await q(`SELECT id FROM customers WHERE id=$1 AND marketing_status='SUBSCRIBED' AND email=$2`,[row.customer_id,row.email])).rows[0];
+    if(!eligible){await q(`UPDATE campaign_recipients SET status='SKIPPED',error='Consent or email changed' WHERE id=$1`,[row.id]);continue;}
     const result=await sendEmail({
       customerId:row.customer_id,campaignId:row.campaign_id,emailType:'CAMPAIGN',
       to:row.email,subject:row.subject,

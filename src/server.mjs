@@ -39,7 +39,7 @@ setInterval(async()=>{
     const reviews=reviewRule?.enabled
       ? await processDueReviewRequests(50)
       : {sent:0,failed:0};
-    const campaigns=await processCampaignQueue(30);
+    const campaigns={sent:0,failed:0};
     if(abandoned.sent||abandoned.failed)console.log('Abandoned checkout processor',abandoned);
     if(storefrontCarts.sent||storefrontCarts.failed)console.log('Storefront abandoned cart processor',storefrontCarts);
     if(reviews.sent||reviews.failed)console.log('Review request processor',reviews);
@@ -48,6 +48,8 @@ setInterval(async()=>{
     console.error('Marketing background processor failed:',e.message);
   }
 },60*60*1000).unref();
+let campaignBusy=false;
+setInterval(async()=>{if(campaignBusy)return;campaignBusy=true;try{await processCampaignQueue(30);}catch(e){console.error('Campaign processor:',e.message);}finally{campaignBusy=false;}},30000).unref();
 setInterval(async()=>{
   try{
     const result=await processChatLifecycle();
@@ -450,6 +452,7 @@ http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/marketing/campaign/create'){
     const raw=(await readBody(req,256*1024)).toString('utf8');
     const data=Object.fromEntries(new URLSearchParams(raw).entries());
+    if(data.csrf!==crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'))return send(res,403,'Invalid campaign request','text/plain');
     try{
       await createCampaign(data);
       res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent('Campaign draft created.')});return res.end();
@@ -461,6 +464,7 @@ http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/marketing/campaign/test'){
     const raw=(await readBody(req,64*1024)).toString('utf8');
     const data=Object.fromEntries(new URLSearchParams(raw).entries());
+    if(data.csrf!==crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'))return send(res,403,'Invalid campaign request','text/plain');
     const result=await sendCampaignTest(Number(data.campaign_id),String(data.to||process.env.EMAIL_REPLY_TO||''));
     const msg=result.ok?'Test email sent.':'Test email failed: '+result.error;
     res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent(msg)});return res.end();
@@ -469,10 +473,10 @@ http.createServer(async(req,res)=>{
   if(req.method==='POST'&&url.pathname==='/marketing/campaign/launch'){
     const raw=(await readBody(req,64*1024)).toString('utf8');
     const data=Object.fromEntries(new URLSearchParams(raw).entries());
+    if(data.csrf!==crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'))return send(res,403,'Invalid campaign request','text/plain');
     try{
       await queueCampaign(Number(data.campaign_id));
-      const result=await processCampaignQueue(30);
-      res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent(`Campaign queued. ${result.sent} sent immediately, ${result.failed} failed.`)});return res.end();
+      res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent('Campaign queued for delivery.')});return res.end();
     }catch(e){
       res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent('Campaign launch failed: '+e.message)});return res.end();
     }
@@ -724,7 +728,7 @@ http.createServer(async(req,res)=>{
   if(req.method==='GET'&&url.pathname==='/marketing'){
     const emailConfig=emailConfigStatus();
     const recentDeliveries=await recentEmailDeliveries(100);
-    return send(res,200,await marketingPage({emailConfig,recentDeliveries,message:url.searchParams.get('message')||''}),'text/html');
+    return send(res,200,await marketingPage({emailConfig,recentDeliveries,csrf:crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'),message:url.searchParams.get('message')||''}),'text/html');
   }
 
   if(req.method==='GET'&&url.pathname==='/setup'){
