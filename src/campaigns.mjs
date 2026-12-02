@@ -1,17 +1,28 @@
 import crypto from 'node:crypto';
+import sanitizeHtml from 'sanitize-html';
 import {q} from './db.mjs';
 import {sendEmail,wrapHotendEmail} from './email.mjs';
 
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 
-function campaignHtml(c,customerId){
+export function cleanCampaignHtml(value){
+  return sanitizeHtml(String(value||''),{
+    allowedTags:['div','span','p','br','hr','h1','h2','h3','h4','h5','h6','strong','b','em','i','u','s','small','sup','sub','blockquote','ul','ol','li','a','img','table','thead','tbody','tfoot','tr','td','th','caption','center'],
+    allowedAttributes:{'*':['style','align','valign','width','height','bgcolor','title','role'],a:['href','target','rel'],img:['src','alt'],table:['border','cellpadding','cellspacing'],td:['colspan','rowspan'],th:['colspan','rowspan']},
+    allowedSchemes:['https','http','mailto','tel'],allowedSchemesByTag:{img:['https','http']},allowProtocolRelative:false,
+    allowedStyles:{'*':Object.fromEntries(['color','background-color','font-family','font-size','font-weight','font-style','line-height','letter-spacing','text-align','text-decoration','text-transform','vertical-align','width','max-width','min-width','height','max-height','min-height','padding','padding-top','padding-bottom','padding-left','padding-right','margin','margin-top','margin-bottom','margin-left','margin-right','border','border-top','border-bottom','border-left','border-right','border-color','border-width','border-style','border-radius','border-collapse','border-spacing','display','white-space','word-break'].map(k=>[k,[/^[a-z0-9#.,%() '"\-\s]+$/i]]))},
+    nonTextTags:['script','style','textarea','option','noscript','iframe','object','template','svg','math']
+  });
+}
+
+export function campaignHtml(c,customerId){
   const base=String(process.env.PUBLIC_BASE_URL||'https://hotend-hub.onrender.com').replace(/\/$/,'');
   const secret=process.env.APP_SECRET||process.env.SHOPIFY_CLIENT_SECRET||'';
   const token=secret?crypto.createHmac('sha256',secret).update(String(customerId)).digest('hex'):'';
   const unsub=token?`${base}/unsubscribe?customer=${encodeURIComponent(customerId)}&token=${token}`:'https://hotend.co.nz';
   return wrapHotendEmail(`
     ${c.headline?'<div style="font-size:22px;font-weight:800;line-height:1.3;margin-bottom:9px">'+esc(c.headline)+'</div>':''}
-    ${c.body_text?'<div style="color:#657d7a;font-size:12px;line-height:1.65;white-space:pre-wrap">'+esc(c.body_text)+'</div>':''}
+    ${c.content_format==='html'?cleanCampaignHtml(c.body_text):c.body_text?'<div style="color:#657d7a;font-size:12px;line-height:1.65;white-space:pre-wrap">'+esc(c.body_text)+'</div>':''}
     ${c.cta_text&&c.cta_url?'<p style="margin:24px 0;text-align:center"><a href="'+esc(c.cta_url)+'" style="display:inline-block;background:#1c3a52;color:#ffffff;text-decoration:none;padding:12px 28px;border-radius:5px;font-size:10px;font-weight:700;letter-spacing:.5px">'+esc(c.cta_text)+'</a></p>':''}
     <div style="background:#f5f7f7;border:1px solid #d7dfdf;border-left:5px solid #3fc2c2;padding:12px 14px;margin-top:18px;color:#718581;font-size:9px;line-height:1.55">You're receiving this because you subscribed to Hotend marketing emails. <a href="${esc(unsub)}" style="color:#1c3a52">Unsubscribe</a>.</div>
   `);
@@ -22,11 +33,14 @@ export async function createCampaign(data){
   const subject=String(data.subject||'').trim();
   if(!name||!subject||!String(data.body_text||'').trim())throw new Error('Campaign name, subject and message are required');
   if(data.cta_url&&!/^https?:\/\//i.test(data.cta_url))throw new Error('Button URL must use HTTP or HTTPS');
-  const r=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,status)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,'DRAFT') RETURNING *`,[
+  const format=data.content_format==='html'?'html':'text';
+  const body=format==='html'?cleanCampaignHtml(data.body_text):String(data.body_text||'').trim();
+  if(!body.trim())throw new Error('Email content is empty after sanitization');
+  const r=await q(`INSERT INTO marketing_campaigns(name,subject,preheader,headline,body_text,cta_text,cta_url,image_url,content_format,status)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'DRAFT') RETURNING *`,[
     name,subject,String(data.preheader||'').trim()||null,String(data.headline||'').trim()||null,
-    String(data.body_text||'').trim()||null,String(data.cta_text||'').trim()||null,
-    String(data.cta_url||'').trim()||null,String(data.image_url||'').trim()||null
+    body,String(data.cta_text||'').trim()||null,
+    String(data.cta_url||'').trim()||null,String(data.image_url||'').trim()||null,format
   ]);
   return r.rows[0];
 }
@@ -68,7 +82,7 @@ export async function sendCampaignTest(campaignId,to){
 
 export async function processCampaignQueue(limit=30){
   await q(`UPDATE campaign_recipients cr SET status='SKIPPED',error='Customer not subscribed' FROM customers c WHERE c.id=cr.customer_id AND cr.status='PENDING' AND c.marketing_status<>'SUBSCRIBED'`);
-  const rows=(await q(`SELECT cr.*,mc.subject,mc.headline,mc.body_text,mc.cta_text,mc.cta_url
+  const rows=(await q(`SELECT cr.*,mc.subject,mc.headline,mc.body_text,mc.content_format,mc.cta_text,mc.cta_url
     FROM campaign_recipients cr
     JOIN marketing_campaigns mc ON mc.id=cr.campaign_id
     JOIN customers c ON c.id=cr.customer_id
