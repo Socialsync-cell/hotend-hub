@@ -282,6 +282,13 @@ http.createServer(async(req,res)=>{
     return res.end(JSON.stringify(result.body));
   }
 
+  if((req.method==='GET'||req.method==='HEAD')&&/^\/campaign-media\/[a-f0-9]{64}$/.test(url.pathname)){
+    const media=(await q('SELECT mime_type,image_data FROM campaign_media WHERE id=$1',[url.pathname.split('/').pop()])).rows[0];
+    if(!media)return send(res,404,'Not found','text/plain');
+    res.writeHead(200,{'Content-Type':media.mime_type,'Content-Length':media.image_data.length,'Cache-Control':'public, max-age=31536000, immutable','X-Content-Type-Options':'nosniff'});
+    return res.end(req.method==='HEAD'?undefined:media.image_data);
+  }
+
   if(req.method==='GET'&&url.pathname.startsWith('/review-photo/')){
     const id=Number(url.pathname.split('/').pop()||0);
     const photo=await getReviewPhoto(id);
@@ -461,6 +468,25 @@ http.createServer(async(req,res)=>{
       else{edit=String(await duplicateCampaign(id));message='Campaign duplicated as a new draft.';}
     }catch(e){message='Campaign action failed: '+e.message;if(url.pathname.endsWith('/update'))edit=String(id);}
     res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent(message)+(edit?'&edit='+encodeURIComponent(edit)+'#campaign-editor':'')});return res.end();
+  }
+  if(req.method==='POST'&&url.pathname==='/marketing/campaign/media'){
+    if(!validAdminSession(req))return send(res,401,{error:'Sign in again.'});
+    const expected=crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex');
+    if(req.headers['x-campaign-csrf']!==expected)return send(res,403,{error:'Invalid request'});
+    try{
+      const bytes=await readBody(req,5*1024*1024);
+      const sig=bytes.subarray(0,6).toString('ascii');
+      const gif=sig==='GIF87a'||sig==='GIF89a';
+      const png=bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'));
+      const jpg=bytes.subarray(0,3).equals(Buffer.from('ffd8ff','hex'));
+      const webp=bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP';
+      if(req.headers['x-media-extension']==='gif'&&!gif)return send(res,400,{error:'This file is named GIF but is not a real GIF. Upload the corrected animated file.'});
+      const mime=gif?'image/gif':png?'image/png':jpg?'image/jpeg':webp?'image/webp':null;
+      if(!mime)return send(res,400,{error:'Only GIF, PNG, JPEG and WebP images are supported.'});
+      const id=crypto.createHash('sha256').update(bytes).digest('hex');
+      await q('INSERT INTO campaign_media(id,mime_type,image_data) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING',[id,mime,bytes]);
+      return send(res,200,{url:'https://hotend-hub.onrender.com/campaign-media/'+id,mime});
+    }catch(e){return send(res,400,{error:e.message==='BODY_TOO_LARGE'?'Image exceeds 5 MB.':'Upload failed.'});}
   }
   if(req.method==='POST'&&url.pathname==='/marketing/campaign/create'){
     const raw=(await readBody(req,256*1024)).toString('utf8');
