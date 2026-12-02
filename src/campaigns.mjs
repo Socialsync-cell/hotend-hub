@@ -20,6 +20,10 @@ export function campaignHtml(c,customerId){
   const secret=process.env.APP_SECRET||process.env.SHOPIFY_CLIENT_SECRET||'';
   const token=secret?crypto.createHmac('sha256',secret).update(String(customerId)).digest('hex'):'';
   const unsub=token?`${base}/unsubscribe?customer=${encodeURIComponent(customerId)}&token=${token}`:'https://hotend.co.nz';
+  if(c.content_format==='html'){
+    const footer=`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0b1425" style="width:100%;background-color:#0b1425;font-family:Arial,Helvetica,sans-serif"><tr><td align="center" style="padding:24px 18px;border-top:1px solid #26364b"><div style="font-size:12px;line-height:1.8;color:#b7c0d0">You're receiving this because you subscribed to Hotend marketing emails.<br><a href="${esc(unsub)}" style="color:#ff9220;text-decoration:underline">Unsubscribe</a></div></td></tr></table>`;
+    return `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="x-apple-disable-message-reformatting"></head><body style="margin:0;padding:0;background-color:#0b1425"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0b1425"><tr><td align="center"><!--[if mso]><table role="presentation" width="700"><tr><td><![endif]--><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:700px;margin:0 auto"><tr><td style="padding:0">${c.preheader?'<div style="display:none;max-height:0;overflow:hidden;mso-hide:all">'+esc(c.preheader)+'</div>':''}${c.headline?'<h1 style="color:#ffffff;font-family:Arial,sans-serif;text-align:center;padding:16px">'+esc(c.headline)+'</h1>':''}${cleanCampaignHtml(c.body_text)}${c.cta_text&&c.cta_url?'<p style="text-align:center;padding:12px"><a style="color:#ff9220" href="'+esc(c.cta_url)+'">'+esc(c.cta_text)+'</a></p>':''}${footer}</td></tr></table><!--[if mso]></td></tr></table><![endif]--></td></tr></table></body></html>`;
+  }
   return wrapHotendEmail(`
     ${c.headline?'<div style="font-size:22px;font-weight:800;line-height:1.3;margin-bottom:9px">'+esc(c.headline)+'</div>':''}
     ${c.content_format==='html'?cleanCampaignHtml(c.body_text):c.body_text?'<div style="color:#657d7a;font-size:12px;line-height:1.65;white-space:pre-wrap">'+esc(c.body_text)+'</div>':''}
@@ -97,7 +101,7 @@ export async function sendCampaignTest(campaignId,to){
 
 export async function processCampaignQueue(limit=30){
   await q(`UPDATE campaign_recipients cr SET status='SKIPPED',error='Customer not subscribed' FROM customers c WHERE c.id=cr.customer_id AND cr.status='PENDING' AND c.marketing_status<>'SUBSCRIBED'`);
-  const rows=(await q(`SELECT cr.*,mc.subject,mc.headline,mc.body_text,mc.content_format,mc.cta_text,mc.cta_url
+  const rows=(await q(`SELECT cr.*,mc.subject,mc.preheader,mc.headline,mc.body_text,mc.content_format,mc.cta_text,mc.cta_url
     FROM campaign_recipients cr
     JOIN marketing_campaigns mc ON mc.id=cr.campaign_id
     JOIN customers c ON c.id=cr.customer_id
