@@ -395,23 +395,31 @@ http.createServer(async(req,res)=>{
     return res.end();
   }
 
-  if(req.method==='GET'&&url.pathname==='/unsubscribe'){
+  if((req.method==='GET'||req.method==='POST')&&url.pathname==='/unsubscribe'){
     const customerId=String(url.searchParams.get('customer')||'');
     const token=String(url.searchParams.get('token')||'');
+    const page=(title,body)=>`<!doctype html><html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hotend | ${title}</title></head><body style="margin:0;background:#f1f3f5;color:#172033;font-family:system-ui,sans-serif"><main style="max-width:480px;margin:32px auto;padding:24px"><div style="background:#0b1425;color:white;padding:24px;border-radius:12px"><strong style="color:#ff9220">HOTEND</strong><h1 style="font-size:24px">${title}</h1>${body}<p><a style="color:#00b9e9" href="https://hotend.co.nz">Return to Hotend</a></p></div></main></body></html>`;
     const secret=process.env.APP_SECRET||process.env.SHOPIFY_CLIENT_SECRET||'';
     const expected=secret?crypto.createHmac('sha256',secret).update(customerId).digest('hex'):'';
     let valid=false;
-    try{valid=!!expected&&expected.length===token.length&&crypto.timingSafeEqual(Buffer.from(expected),Buffer.from(token));}catch{}
-    if(!valid)return send(res,400,'Invalid unsubscribe link','text/plain');
-    const {q}=await import('./db.mjs');
-    const customer=(await q(`SELECT id,shopify_customer_id,email FROM customers WHERE id=$1 LIMIT 1`,[Number(customerId)])).rows[0];
-    if(!customer?.shopify_customer_id)return send(res,404,'Customer not found','text/plain');
+    try{valid=!!expected&&/^[0-9a-f]{64}$/.test(token)&&crypto.timingSafeEqual(Buffer.from(expected),Buffer.from(token));}catch{}
+    if(!valid||! /^(0|[1-9][0-9]{0,18})$/.test(customerId))return send(res,400,page('Invalid unsubscribe link','<p>Please use the unsubscribe link in your original email.</p>'),'text/html');
+    if(customerId==='0')return send(res,200,page('Unsubscribe test successful','<p>This is a test email or preview. No customer subscription has been changed. Live campaigns use individual subscriber links.</p>'),'text/html');
     try{
-      await setCustomerEmailMarketingState(customer.shopify_customer_id,'UNSUBSCRIBED');
-      await q(`UPDATE customers SET marketing_status='UNSUBSCRIBED',updated_at=NOW() WHERE id=$1`,[customer.id]);
-      return send(res,200,`<!doctype html><html><body style="font-family:system-ui;background:#fffcf7;color:#172033"><div style="max-width:640px;margin:60px auto;background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:28px"><h1>Unsubscribed</h1><p>You have been unsubscribed from Hotend marketing emails.</p><p><a href="https://hotend.co.nz">Return to Hotend</a></p></div></body></html>`,'text/html');
+      const customer=(await q('SELECT id,shopify_customer_id,marketing_status FROM customers WHERE id=$1 LIMIT 1',[customerId])).rows[0];
+      if(!customer)return send(res,404,page('Subscription not found','<p>This subscription is no longer available. Contact info@hotend.co.nz if you need assistance.</p>'),'text/html');
+      if(req.method==='GET'){
+        return send(res,200,page('Unsubscribe from Hotend','<p>Confirm that you no longer wish to receive Hotend marketing emails.</p><form method="post" action="/unsubscribe?customer='+encodeURIComponent(customerId)+'&amp;token='+encodeURIComponent(token)+'"><button type="submit" style="background:#ff9220;color:#0b1425;border:0;border-radius:6px;padding:14px 20px;font-weight:700;cursor:pointer">Confirm unsubscribe</button></form>'),'text/html');
+      }
+      await q("UPDATE customers SET marketing_status='UNSUBSCRIBED',updated_at=NOW() WHERE id=$1",[customer.id]);
+      if(customer.shopify_customer_id){
+        const updated=await setCustomerEmailMarketingState(customer.shopify_customer_id,'UNSUBSCRIBED');
+        if(!updated?.id)throw new Error('Shopify did not confirm unsubscribe');
+      }
+      return send(res,200,page('Unsubscribed','<p>You have been unsubscribed from Hotend marketing emails.</p>'),'text/html');
     }catch(e){
-      return send(res,500,'Unable to unsubscribe: '+e.message,'text/plain');
+      console.error('Public unsubscribe failed:',e.message);
+      return send(res,503,page('Unable to confirm unsubscribe','<p>Please try again or contact info@hotend.co.nz for assistance.</p>'),'text/html');
     }
   }
 
