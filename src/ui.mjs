@@ -124,6 +124,7 @@ export async function marketingPage({emailConfig,recentDeliveries=[],message='',
     <div class="campaign-results"><div><strong>${Number(c.sent_count||0)}</strong><span>Sent</span></div><div><strong>${Number(c.failed_count||0)}</strong><span>Failed</span></div><div><strong>${Number(c.pending_count||0)}</strong><span>Pending</span></div></div></div>
     <div class="campaign-controls"><div class="campaign-actions">
       ${c.status==='DRAFT'?`<a class="campaign-btn secondary" href="/marketing?edit=${esc(c.id)}#campaign-editor">Edit</a>`:''}
+      ${Number(c.retryable_count||0)>0&&c.status!=='DRAFT'?`<form method="post" action="/marketing/campaign/retry" onsubmit="return confirm('Resend only eligible quota-failed emails? Previously sent emails will not be repeated.')">${hidden(c)}<button class="campaign-btn primary" type="submit">Resend failed emails (${Number(c.retryable_count)})</button></form>`:''}
       <form method="post" action="/marketing/campaign/duplicate">${hidden(c)}<button class="campaign-btn secondary" type="submit">Duplicate</button></form>
       ${c.status!=='SENDING'?`<form method="post" action="/marketing/campaign/delete" onsubmit="return confirm('Delete this campaign from history? Delivery logs will be retained.')">${hidden(c)}<button class="campaign-btn danger" type="submit">Delete</button></form>`:'<span class="muted">Sending — locked</span>'}
     </div>
