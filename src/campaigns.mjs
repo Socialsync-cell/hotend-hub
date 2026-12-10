@@ -105,7 +105,7 @@ export async function processCampaignQueue(limit=30){
   await q(`WITH requeued AS (
     UPDATE campaign_recipients cr SET status='PENDING' FROM marketing_campaigns mc, customers c
     WHERE cr.campaign_id=mc.id AND c.id=cr.customer_id AND cr.status='FAILED' AND cr.error LIKE 'RESEND_429:%'
-      AND mc.deleted_at IS NULL AND mc.status IN ('SENT','SENDING') AND mc.created_at >= '2026-12-10T00:00:00Z'::timestamptz
+      AND mc.deleted_at IS NULL AND mc.status IN ('SENT','SENDING') AND (mc.id=2 OR mc.created_at >= '2026-12-10T00:00:00Z'::timestamptz)
       AND c.marketing_status='SUBSCRIBED' AND c.email=cr.email
       AND NOT EXISTS (SELECT 1 FROM email_deliveries e WHERE e.campaign_id=cr.campaign_id AND LOWER(e.recipient)=LOWER(cr.email) AND e.email_type='CAMPAIGN' AND (e.status IN ('SENT','QUEUED') OR e.provider_message_id IS NOT NULL OR (e.status='FAILED' AND COALESCE(e.error,'') NOT LIKE 'RESEND_429:%')))
     RETURNING cr.campaign_id
