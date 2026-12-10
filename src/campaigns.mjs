@@ -100,6 +100,16 @@ export async function sendCampaignTest(campaignId,to){
 }
 
 export async function processCampaignQueue(limit=30){
+  const paused=(await q(`SELECT 1 FROM email_deliveries WHERE email_type='CAMPAIGN' AND error LIKE 'RESEND_429:%' AND created_at > NOW() - CASE WHEN error ILIKE '%monthly%' THEN INTERVAL '24 hours' WHEN error ILIKE '%daily%' THEN INTERVAL '1 hour' ELSE INTERVAL '1 minute' END LIMIT 1`)).rows.length;
+  if(paused)return {checked:0,sent:0,failed:0};
+  await q(`WITH requeued AS (
+    UPDATE campaign_recipients cr SET status='PENDING' FROM marketing_campaigns mc, customers c
+    WHERE cr.campaign_id=mc.id AND c.id=cr.customer_id AND cr.status='FAILED' AND cr.error LIKE 'RESEND_429:%'
+      AND mc.deleted_at IS NULL AND mc.status IN ('SENT','SENDING') AND mc.created_at >= '2026-12-10T00:00:00Z'::timestamptz
+      AND c.marketing_status='SUBSCRIBED' AND c.email=cr.email
+      AND NOT EXISTS (SELECT 1 FROM email_deliveries e WHERE e.campaign_id=cr.campaign_id AND LOWER(e.recipient)=LOWER(cr.email) AND e.email_type='CAMPAIGN' AND (e.status IN ('SENT','QUEUED') OR e.provider_message_id IS NOT NULL OR (e.status='FAILED' AND COALESCE(e.error,'') NOT LIKE 'RESEND_429:%')))
+    RETURNING cr.campaign_id
+  ) UPDATE marketing_campaigns mc SET status='SENDING' WHERE mc.id IN (SELECT campaign_id FROM requeued)`);
   await q(`UPDATE campaign_recipients cr SET status='SKIPPED',error='Customer not subscribed' FROM customers c WHERE c.id=cr.customer_id AND cr.status='PENDING' AND c.marketing_status<>'SUBSCRIBED'`);
   const rows=(await q(`SELECT cr.*,mc.subject,mc.preheader,mc.headline,mc.body_text,mc.content_format,mc.cta_text,mc.cta_url
     FROM campaign_recipients cr
@@ -111,6 +121,14 @@ export async function processCampaignQueue(limit=30){
   for(const row of rows){
     const eligible=(await q(`SELECT id FROM customers WHERE id=$1 AND marketing_status='SUBSCRIBED' AND email=$2`,[row.customer_id,row.email])).rows[0];
     if(!eligible){await q(`UPDATE campaign_recipients SET status='SKIPPED',error='Consent or email changed' WHERE id=$1`,[row.id]);continue;}
+    const prior=(await q(`SELECT id,status,provider_message_id FROM email_deliveries WHERE campaign_id=$1 AND LOWER(recipient)=LOWER($2) AND email_type='CAMPAIGN' AND (status IN ('SENT','QUEUED') OR provider_message_id IS NOT NULL) ORDER BY (status='SENT' OR provider_message_id IS NOT NULL) DESC,id DESC LIMIT 1`,[row.campaign_id,row.email])).rows[0];
+    if(prior){
+      if(prior.status==='SENT'||prior.provider_message_id){await q(`UPDATE campaign_recipients SET status='SENT',email_delivery_id=$2,sent_at=COALESCE(sent_at,NOW()),error=NULL WHERE id=$1`,[row.id,prior.id]);}
+      else{await q(`UPDATE campaign_recipients SET status='FAILED',error='Uncertain prior delivery; manual review required' WHERE id=$1`,[row.id]);}
+      continue;
+    }
+    const claimed=await q(`UPDATE campaign_recipients SET status='PROCESSING' WHERE id=$1 AND status='PENDING' RETURNING id`,[row.id]);
+    if(!claimed.rows.length)continue;
     const result=await sendEmail({
       customerId:row.customer_id,campaignId:row.campaign_id,emailType:'CAMPAIGN',
       to:row.email,subject:row.subject,
@@ -118,11 +136,12 @@ export async function processCampaignQueue(limit=30){
       metadata:{campaign_id:row.campaign_id}
     });
     if(result.ok){
-      await q(`UPDATE campaign_recipients SET status='SENT',email_delivery_id=$2,sent_at=NOW() WHERE id=$1`,[row.id,result.deliveryId]);sent++;
+      await q(`UPDATE campaign_recipients SET status='SENT',email_delivery_id=$2,sent_at=NOW(),error=NULL WHERE id=$1`,[row.id,result.deliveryId]);sent++;
     }else{
       await q(`UPDATE campaign_recipients SET status='FAILED',error=$2 WHERE id=$1`,[row.id,String(result.error||'').slice(0,2000)]);failed++;
+      if(String(result.error||'').startsWith('RESEND_429:'))break;
     }
   }
-  await q(`UPDATE marketing_campaigns mc SET status='SENT',sent_at=NOW() WHERE mc.status='SENDING' AND NOT EXISTS (SELECT 1 FROM campaign_recipients cr WHERE cr.campaign_id=mc.id AND cr.status='PENDING')`);
+  await q(`UPDATE marketing_campaigns mc SET status='SENT',sent_at=NOW() WHERE mc.status='SENDING' AND NOT EXISTS (SELECT 1 FROM campaign_recipients cr WHERE cr.campaign_id=mc.id AND cr.status IN ('PENDING','PROCESSING'))`);
   return {checked:rows.length,sent,failed};
 }
