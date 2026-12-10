@@ -67,7 +67,8 @@ export async function listCampaigns(){
     COUNT(cr.id)::int recipient_count,
     COUNT(cr.id) FILTER (WHERE cr.status='SENT')::int sent_count,
     COUNT(cr.id) FILTER (WHERE cr.status='FAILED')::int failed_count,
-    COUNT(cr.id) FILTER (WHERE cr.status='PENDING')::int pending_count
+    COUNT(cr.id) FILTER (WHERE cr.status IN ('PENDING','PROCESSING'))::int pending_count,
+    COUNT(cr.id) FILTER (WHERE cr.status='FAILED' AND cr.error LIKE 'RESEND_429:%')::int retryable_count
     FROM marketing_campaigns mc
     LEFT JOIN campaign_recipients cr ON cr.campaign_id=mc.id
     WHERE mc.deleted_at IS NULL
@@ -99,17 +100,22 @@ export async function sendCampaignTest(campaignId,to){
   });
 }
 
+export async function retryFailedCampaign(campaignId){
+  const result=await q(`WITH requeued AS (
+    UPDATE campaign_recipients cr SET status='PENDING' FROM marketing_campaigns mc, customers c
+    WHERE cr.campaign_id=mc.id AND c.id=cr.customer_id AND cr.status='FAILED' AND cr.error LIKE 'RESEND_429:%'
+      AND mc.deleted_at IS NULL AND mc.status IN ('SENT','SENDING') AND mc.id=$1
+      AND c.marketing_status='SUBSCRIBED' AND c.email=cr.email
+      AND NOT EXISTS (SELECT 1 FROM email_deliveries e WHERE e.campaign_id=cr.campaign_id AND LOWER(e.recipient)=LOWER(cr.email) AND e.email_type='CAMPAIGN' AND (e.status IN ('SENT','QUEUED') OR e.provider_message_id IS NOT NULL OR (e.status='FAILED' AND COALESCE(e.error,'') NOT LIKE 'RESEND_429:%')))
+    RETURNING cr.campaign_id,cr.id
+  ), reopened AS (UPDATE marketing_campaigns mc SET status='SENDING' WHERE mc.id IN (SELECT campaign_id FROM requeued) RETURNING mc.id) SELECT count(*)::int AS count FROM requeued`,[campaignId]);
+  return result.rows[0].count;
+
+}
+
 export async function processCampaignQueue(limit=30){
   const paused=(await q(`SELECT 1 FROM email_deliveries WHERE email_type='CAMPAIGN' AND error LIKE 'RESEND_429:%' AND created_at > NOW() - CASE WHEN error ILIKE '%monthly%' THEN INTERVAL '24 hours' WHEN error ILIKE '%daily%' THEN INTERVAL '1 hour' ELSE INTERVAL '1 minute' END LIMIT 1`)).rows.length;
   if(paused)return {checked:0,sent:0,failed:0};
-  await q(`WITH requeued AS (
-    UPDATE campaign_recipients cr SET status='PENDING' FROM marketing_campaigns mc, customers c
-    WHERE cr.campaign_id=mc.id AND c.id=cr.customer_id AND cr.status='FAILED' AND cr.error LIKE 'RESEND_429:%'
-      AND mc.deleted_at IS NULL AND mc.status IN ('SENT','SENDING') AND (mc.id=2 OR mc.created_at >= '2026-12-10T00:00:00Z'::timestamptz)
-      AND c.marketing_status='SUBSCRIBED' AND c.email=cr.email
-      AND NOT EXISTS (SELECT 1 FROM email_deliveries e WHERE e.campaign_id=cr.campaign_id AND LOWER(e.recipient)=LOWER(cr.email) AND e.email_type='CAMPAIGN' AND (e.status IN ('SENT','QUEUED') OR e.provider_message_id IS NOT NULL OR (e.status='FAILED' AND COALESCE(e.error,'') NOT LIKE 'RESEND_429:%')))
-    RETURNING cr.campaign_id
-  ) UPDATE marketing_campaigns mc SET status='SENDING' WHERE mc.id IN (SELECT campaign_id FROM requeued)`);
   await q(`UPDATE campaign_recipients cr SET status='SKIPPED',error='Customer not subscribed' FROM customers c WHERE c.id=cr.customer_id AND cr.status='PENDING' AND c.marketing_status<>'SUBSCRIBED'`);
   const rows=(await q(`SELECT cr.*,mc.subject,mc.preheader,mc.headline,mc.body_text,mc.content_format,mc.cta_text,mc.cta_url
     FROM campaign_recipients cr
