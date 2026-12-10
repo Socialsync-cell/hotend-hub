@@ -9,7 +9,7 @@ import {processShopifyWebhook} from './webhooks.mjs';
 import {emailConfigStatus,recentEmailDeliveries,emailPreviewHtml} from './email.mjs';
 import {syncAbandonedCheckouts,processDueAbandonedEmails,processDueStorefrontCartEmails,abandonedStats} from './abandoned.mjs';
 import {renderReviewForm,submitReviewForm,processDueReviewRequests,reviewAutomationStats,renderReviewStartPage,beginVerifiedProductReview,getReviewPhoto} from './reviews.mjs';
-import {createCampaign,updateCampaign,deleteCampaign,duplicateCampaign,listCampaigns,queueCampaign,sendCampaignTest,processCampaignQueue} from './campaigns.mjs';
+import {createCampaign,updateCampaign,deleteCampaign,duplicateCampaign,listCampaigns,queueCampaign,sendCampaignTest,processCampaignQueue,retryFailedCampaign} from './campaigns.mjs';
 import {listPopups,updatePopup,togglePopup,deletePopup} from './popups.mjs';
 import {listChatSessions,getChatSession,replyToChat,setChatClosed} from './chats.mjs';
 import {getChatSettings,updateChatSettings,chatIntegrationStatus,generateAiReply,saveAiSummary} from './ai_chat.mjs';
@@ -464,7 +464,7 @@ http.createServer(async(req,res)=>{
     return send(res,200,emailPreviewHtml(url.searchParams.get('type')||'welcome'),'text/html');
   }
 
-  if(req.method==='POST'&&['/marketing/campaign/update','/marketing/campaign/delete','/marketing/campaign/duplicate'].includes(url.pathname)){
+  if(req.method==='POST'&&['/marketing/campaign/update','/marketing/campaign/delete','/marketing/campaign/duplicate','/marketing/campaign/retry'].includes(url.pathname)){
     const data=Object.fromEntries(new URLSearchParams((await readBody(req,1024*1024)).toString('utf8')).entries());
     if(data.csrf!==crypto.createHmac('sha256',adminSessionSecret()).update('campaign:'+parseCookies(req).hotend_hub_admin).digest('hex'))return send(res,403,'Invalid campaign request','text/plain');
     const id=Number(data.campaign_id);
@@ -473,6 +473,7 @@ http.createServer(async(req,res)=>{
       if(!Number.isSafeInteger(id)||id<1)throw new Error('Invalid campaign ID');
       if(url.pathname.endsWith('/update')){await updateCampaign(id,data);message='Campaign changes saved.';}
       else if(url.pathname.endsWith('/delete')){await deleteCampaign(id);message='Campaign deleted. Delivery history retained.';}
+      else if(url.pathname.endsWith('/retry')){const count=await retryFailedCampaign(id);message=count?count+' failed email(s) queued for resend. Sending will respect provider quota pauses.':'No eligible failed emails to resend.';}
       else{edit=String(await duplicateCampaign(id));message='Campaign duplicated as a new draft.';}
     }catch(e){message='Campaign action failed: '+e.message;if(url.pathname.endsWith('/update'))edit=String(id);}
     res.writeHead(303,{Location:'/marketing?message='+encodeURIComponent(message)+(edit?'&edit='+encodeURIComponent(edit)+'#campaign-editor':'')});return res.end();
