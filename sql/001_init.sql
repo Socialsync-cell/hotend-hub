@@ -500,3 +500,10 @@ ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS content_format TEXT NOT
 ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS campaign_media (id TEXT PRIMARY KEY, mime_type TEXT NOT NULL, image_data BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
+-- Shared by every Hub worker that sends through the same Resend account.
+CREATE TABLE IF NOT EXISTS resend_send_window (
+  id BOOLEAN PRIMARY KEY CHECK (id),
+  next_request_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO resend_send_window(id) VALUES(TRUE) ON CONFLICT DO NOTHING;

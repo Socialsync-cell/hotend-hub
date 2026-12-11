@@ -125,6 +125,8 @@ export async function processCampaignQueue(limit=30){
     ORDER BY cr.id ASC LIMIT $1`,[Math.max(1,Math.min(100,Number(limit)||30))])).rows;
   let sent=0,failed=0;
   for(const row of rows){
+    const claimed=await q(`UPDATE campaign_recipients SET status='PROCESSING' WHERE id=$1 AND status='PENDING' RETURNING id`,[row.id]);
+    if(!claimed.rows.length)continue;
     const eligible=(await q(`SELECT id FROM customers WHERE id=$1 AND marketing_status='SUBSCRIBED' AND email=$2`,[row.customer_id,row.email])).rows[0];
     if(!eligible){await q(`UPDATE campaign_recipients SET status='SKIPPED',error='Consent or email changed' WHERE id=$1`,[row.id]);continue;}
     const prior=(await q(`SELECT id,status,provider_message_id FROM email_deliveries WHERE campaign_id=$1 AND LOWER(recipient)=LOWER($2) AND email_type='CAMPAIGN' AND (status IN ('SENT','QUEUED') OR provider_message_id IS NOT NULL) ORDER BY (status='SENT' OR provider_message_id IS NOT NULL) DESC,id DESC LIMIT 1`,[row.campaign_id,row.email])).rows[0];
@@ -133,8 +135,6 @@ export async function processCampaignQueue(limit=30){
       else{await q(`UPDATE campaign_recipients SET status='FAILED',error='Uncertain prior delivery; manual review required' WHERE id=$1`,[row.id]);}
       continue;
     }
-    const claimed=await q(`UPDATE campaign_recipients SET status='PROCESSING' WHERE id=$1 AND status='PENDING' RETURNING id`,[row.id]);
-    if(!claimed.rows.length)continue;
     const result=await sendEmail({
       customerId:row.customer_id,campaignId:row.campaign_id,emailType:'CAMPAIGN',
       to:row.email,subject:row.subject,
