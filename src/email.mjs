@@ -1,4 +1,5 @@
 import {q} from './db.mjs';
+import {sendResendEmail} from './resend.mjs';
 import {renderAutomationEmail} from './automations.mjs';
 
 function esc(v){
@@ -118,17 +119,7 @@ export async function sendEmail({customerId=null,campaignId=null,emailType,to,su
     };
     if(process.env.EMAIL_REPLY_TO)payload.reply_to=process.env.EMAIL_REPLY_TO;
 
-    const r=await fetch('https://api.resend.com/emails',{
-      method:'POST',
-      headers:{
-        'Authorization':'Bearer '+apiKey,
-        'Content-Type':'application/json'
-      },
-      body:JSON.stringify(payload)
-    });
-    const text=await r.text();
-    if(!r.ok)throw new Error('RESEND_'+r.status+': '+text.slice(0,1000));
-    const data=JSON.parse(text||'{}');
+    const data=await sendResendEmail(apiKey,payload,deliveryId);
 
     await q(`UPDATE email_deliveries
       SET status='SENT',provider_message_id=$2,sent_at=NOW()
