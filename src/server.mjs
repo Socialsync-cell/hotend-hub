@@ -694,8 +694,13 @@ http.createServer(async(req,res)=>{
     }
   if(req.method==='GET'&&url.pathname==='/chat-settings'){
     const settings=await getChatSettings();
+    const staff=String(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE||'').replace(/\D/g,'');
+    const {rows}=await q(`SELECT MAX(received_at) AS last_message, NOW() AS checked_at
+      FROM whatsapp_staff_inbox WHERE staff_phone=$1`,[staff]);
+    const windowInfo={last:rows[0].last_message?.getTime()??null,now:rows[0].checked_at.getTime()};
+    if(url.searchParams.get('view')==='window')return send(res,200,windowInfo);
     const integration=chatIntegrationStatus(settings);
-    return send(res,200,await (await import('./ui.mjs')).chatSettingsPage({settings,integration,csrf,alertText,alertName,message:url.searchParams.get('message')||''}),'text/html');
+    return send(res,200,await (await import('./ui.mjs')).chatSettingsPage({settings,integration,csrf,alertText,alertName,windowInfo,message:url.searchParams.get('message')||''}),'text/html');
   }
 
   if(req.method==='POST'&&url.pathname==='/chat-settings/update'){

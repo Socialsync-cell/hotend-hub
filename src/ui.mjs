@@ -566,11 +566,62 @@ export async function automationsPage({rules=[],message=''}) {
   </div></body></html>`;
 }
 
-export async function chatSettingsPage({settings={},integration={},csrf='',alertText='',alertName='',message=''}) {
+export async function chatSettingsPage({settings={},integration={},csrf='',alertText='',alertName='',windowInfo={},message=''}) {
   return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hotend Hub Chat Settings</title><style>
   *{box-sizing:border-box}body{margin:0;background:#fffcf7;color:#172033;font-family:system-ui,-apple-system,Segoe UI,sans-serif}.top{background:#0b2748;color:#fff;padding:18px 24px;display:flex;align-items:center;justify-content:space-between;gap:18px}.brand{font-size:26px;font-weight:900}.brand span{color:#f5b51b}.top nav{display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}.top a{color:#fff;text-decoration:none}.wrap{max-width:920px;margin:auto;padding:24px}.panel{background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:20px;margin-bottom:16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.wide{grid-column:1/-1}label{font-weight:700}input,select,textarea{width:100%;margin-top:6px;border:1px solid #cbd5e1;border-radius:10px;padding:10px;font:inherit}textarea{min-height:90px}.check{display:flex;align-items:center;gap:8px}.check input{width:auto;margin:0}.btn{background:#f5b51b;color:#0b2748;border:0;border-radius:10px;padding:11px 15px;font-weight:900;cursor:pointer}.state{display:inline-block;font-size:11px;font-weight:900;padding:5px 9px;border-radius:999px}.state.ok{background:#dcfce7;color:#166534}.state.bad{background:#fee2e2;color:#991b1b}.muted{color:#667085;font-size:13px}.msg{background:#eef6ff;border:1px solid #bfdbfe;padding:12px 14px;border-radius:10px;margin-bottom:16px}@media(max-width:700px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}.top{align-items:flex-start;flex-direction:column}.top nav{justify-content:flex-start}}
   </style></head><body><div class="top"><div class="brand">HOTEND <span>HUB</span></div><nav><a href="/">Dashboard</a><a href="/customers">Customers</a><a href="/reviews-admin">Reviews</a><a href="/automations">Automations</a><a href="/marketing">Marketing</a><a href="/popups">Popups</a><a href="/chats">Chats</a><a href="/chat-settings">Chat Settings</a><a href="/tracking-admin">Tracking</a><a href="/setup">Setup</a><a href="/auth/logout">Log out</a></nav></div>
   <div class="wrap"><h1>Chatbox v2</h1>${message?'<div class="msg">'+esc(message)+'</div>':''}
+    <section class="panel" id="whatsapp-window" data-last="${Number(windowInfo.last)||0}" data-now="${Number(windowInfo.now)||Date.now()}" style="border-left:5px solid #19795b">
+      <div style="display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:19px">WhatsApp 24-hour window</h2>
+        <span class="state" id="wa-status">Checking</span>
+      </div>
+      <div id="wa-time" style="font-size:30px;font-weight:800;font-variant-numeric:tabular-nums;color:#0b2748;margin:14px 0"></div>
+      <div id="wa-times" style="line-height:1.7;font-size:14px"></div>
+      <p class="muted" style="line-height:1.55">Estimated from the latest message your staff phone sent to Hotend. Send <strong>CHATS</strong> to refresh the window without replying to a customer. Hotend switches to an approved template five minutes early if one is configured.</p>
+      <div class="muted" id="wa-check"></div>
+      <noscript>Enable JavaScript to view the countdown.</noscript>
+    </section>
+    <script>
+    (function(){
+      const panel=document.getElementById('whatsapp-window');
+      const status=document.getElementById('wa-status'),clock=document.getElementById('wa-time');
+      const dates=document.getElementById('wa-times'),check=document.getElementById('wa-check');
+      const nz=new Intl.DateTimeFormat('en-NZ',{timeZone:'Pacific/Auckland',day:'numeric',month:'short',year:'numeric',hour:'numeric',minute:'2-digit',second:'2-digit',hour12:true});
+      let last=Number(panel.dataset.last),offset=Number(panel.dataset.now)-Date.now(),busy=false;
+      function draw(){
+        const end=last+86400000;
+        const left=Math.max(0,Math.ceil((end-Date.now()-offset)/1000));
+        const open=last>0&&left>0;
+        status.textContent=open?'Open':'Closed';
+        status.className='state '+(open?'ok':'bad');
+        panel.style.borderLeftColor=open?'#19795b':'#b42318';
+        clock.textContent=open?[Math.floor(left/3600),Math.floor(left/60)%60,left%60].map(n=>String(n).padStart(2,'0')).join(':')+' left':'Window closed';
+        dates.textContent=last?'Last staff message • '+nz.format(last)+' NZ time'+String.fromCharCode(10)+(open?'Estimated close':'Estimated expiry')+' • '+nz.format(end)+' NZ time':'No staff message recorded in the last 24 hours.';
+        dates.style.whiteSpace='pre-line';
+      }
+      async function refresh(){
+        if(busy||document.hidden)return;
+        busy=true;
+        try{
+          const r=await fetch('/chat-settings?view=window',{cache:'no-store',redirect:'error'});
+          if(!r.ok)throw Error();
+          const data=await r.json();
+          if(!Number.isFinite(data.now)||!(data.last===null||Number.isFinite(data.last)))throw Error();
+          last=data.last||0;
+          offset=data.now-Date.now();
+          check.textContent='Checks for new staff messages every minute.';
+          draw();
+        }catch{check.textContent='Could not refresh. Reload this page to check the latest window.';}
+        finally{busy=false;}
+      }
+      check.textContent='Checks for new staff messages every minute.';
+      draw();
+      setInterval(draw,1000);
+      setInterval(refresh,60000);
+      document.addEventListener('visibilitychange',refresh);
+    })();
+    </script>
     <div class="panel"><h2>Integration status</h2>
       <p><span class="state ${integration.openai?'ok':'bad'}">OpenAI: ${integration.openai?'Ready':'Missing API key'}</span></p>
       <p><span class="state ${integration.whatsappHandoff?'ok':'bad'}">Staff WhatsApp bridge: ${integration.whatsappHandoff?'Ready':'Not configured'}</span></p>
