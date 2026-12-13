@@ -209,7 +209,10 @@ export async function proxyTracking(url){
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...fallback,tracking_source:'Shopify carrier events',tracking_checked_at:new Date().toISOString()},order:orderBody}};
   }
   orderBody.delivered_at=null;
-  return {status:200,body:{ok:true,tracking_available:false,shipment:{...ship,status:live.state==='no_scans'?'Awaiting Zappy tracking update':'Zappy tracking temporarily unavailable',delivered_at:null,last_event_at:null,events:[],tracking_source:'Zappy',tracking_refresh_state:live.state},order:orderBody}};
+  const trackingNumber=String(ship.tracking_number||'').trim();
+  const isNZPost=/nz\s*post|new zealand post/i.test(String(ship.carrier||''));
+  const trackingUrl=isNZPost&&trackingNumber?'https://www.nzpost.co.nz/tools/tracking?trackid='+encodeURIComponent(trackingNumber):ship.tracking_url;
+  return {status:200,body:{ok:true,tracking_available:false,shipment:{...ship,tracking_url:trackingUrl,status:live.state==='no_scans'?'Awaiting courier scan':'Tracking update unavailable',delivered_at:null,last_event_at:null,events:[],tracking_refresh_state:live.state},order:orderBody}};
 }
 
 export async function proxyConfig(){
