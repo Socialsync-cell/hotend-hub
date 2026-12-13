@@ -1,4 +1,4 @@
-import {gql} from './shopify.mjs';
+import {gql,getStoredAccessToken} from './shopify.mjs';
 import {q} from './db.mjs';
 const statusMap={ATTEMPTED_DELIVERY:'Delivery attempted',CANCELED:'Cancelled',CARRIER_PICKED_UP:'Picked up',PICKED_UP:'Picked up',CONFIRMED:'Courier booked for pickup',DELAYED:'Delayed',DELIVERED:'Delivered',FAILURE:'Delivery issue',IN_TRANSIT:'In transit',LABEL_PRINTED:'Courier booked for pickup',LABEL_PURCHASED:'Courier booked for pickup',LABEL_VOIDED:'Label voided',NOT_DELIVERED:'Not delivered',OUT_FOR_DELIVERY:'Out for delivery',READY_FOR_PICKUP:'Ready for pickup',SUBMITTED:'Courier booked for pickup'};
 const norm=v=>String(v||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
@@ -38,7 +38,25 @@ export async function liveShopifyShipment(orderId,tracking,shipmentId){
           const result=await gql('query TrackingFulfillment($id:ID!){node(id:$id){... on Fulfillment{id order{id} status displayStatus trackingInfo{company number url} events(first:50){nodes{status happenedAt city province country estimatedDeliveryAt}}}}}',{id:refs[0].ref});
           const f=result?.node;
           if(f?.id===refs[0].ref&&f.order?.id===orderId)value=parseShopifyShipment({fulfillments:[f]},tracking);
-          console.log('Shopify direct fulfillment lookup:',value?'matched':'no verified match');
+          console.log('Shopify direct fulfillment lookup:',JSON.stringify({matched:!!value,nodePresent:!!f,idMatch:f?.id===refs[0].ref,orderMatch:f?.order?.id===orderId,trackingMatch:(f?.trackingInfo||[]).some(t=>norm(t.number)===norm(tracking)),displayStatus:f?.displayStatus||null,eventCount:f?.events?.nodes?.length||0}));
+          if(!value){
+            const oid=orderId.split('/').pop(), fid=refs[0].ref.split('/').pop();
+            const base='https://'+process.env.SHOPIFY_STORE+'/admin/api/'+(process.env.SHOPIFY_API_VERSION||'2026-10')+'/orders/'+oid+'/fulfillments/'+fid;
+            const headers={'X-Shopify-Access-Token':await getStoredAccessToken(),Accept:'application/json'};
+            const response=await fetch(base+'.json',{headers,signal:AbortSignal.timeout(2500),redirect:'error'});
+            if(response.ok){
+              const rf=(await response.json()).fulfillment;
+              const nums=rf?.tracking_numbers||[rf?.tracking_number];
+              const index=nums.findIndex(n=>norm(n)===norm(tracking));
+              if(String(rf?.id)===fid&&String(rf?.order_id)===oid&&index>=0&&String(rf.status).toLowerCase()!=='cancelled'){
+                const eventResponse=await fetch(base+'/events.json',{headers,signal:AbortSignal.timeout(2500),redirect:'error'}).catch(()=>null);
+                const rawEvents=eventResponse?.ok?(await eventResponse.json()).fulfillment_events||[]:[];
+                const events=rawEvents.filter(e=>String(e.fulfillment_id)===fid&&String(e.order_id)===oid).map(e=>({status:String(e.status||'').toUpperCase(),happenedAt:e.happened_at,city:e.city,province:e.province,country:e.country}));
+                value=parseShopifyShipment({fulfillments:[{status:String(rf.status).toUpperCase(),displayStatus:String(rf.shipment_status||'').toUpperCase(),trackingInfo:[{number:nums[index],company:rf.tracking_company,url:rf.tracking_urls?.[index]||rf.tracking_url}],events:{nodes:events}}]},tracking);
+              }
+            }
+            console.log('Shopify REST fulfillment lookup:',JSON.stringify({http:response.status,matched:!!value}));
+          }
         }
       }
       if(cache.size>=500)cache.delete(cache.keys().next().value);
