@@ -189,7 +189,7 @@ export async function proxyTracking(url){
     }};
   }
 
-  // Run independent sources concurrently; do not let an upstream timeout block the app proxy.
+  // Prefer verified Shopify fulfillment data; use Zappy only when Shopify has no usable status.
   const within=(promise,ms,fallback)=>new Promise(resolve=>{
     const timer=setTimeout(()=>resolve(fallback),ms);
     Promise.resolve(promise).then(value=>{clearTimeout(timer);resolve(value);},()=>{clearTimeout(timer);resolve(fallback);});
@@ -197,21 +197,20 @@ export async function proxyTracking(url){
   const shopifyId=String(orderRow.shopify_order_id||'');
   const orderGid=/^\d+$/.test(shopifyId)?'gid://shopify/Order/'+shopifyId:shopifyId;
   console.log('Tracking proxy: verified order, requesting shipment sources');
-  const fallbackPromise=within(liveShopifyShipment(orderGid,ship.tracking_number),3500,null);
-  const live=await within(liveZappyTracking(ship),2200,{state:'unavailable'});
+  const primary=await within(liveShopifyShipment(orderGid,ship.tracking_number),4500,null);
+  if(primary){
+    orderBody.delivered_at=primary.delivered_at;
+    return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...primary,carrier:primary.carrier||ship.carrier,tracking_url:primary.tracking_url||ship.tracking_url,tracking_source:'Shopify',tracking_checked_at:new Date().toISOString()},order:orderBody}};
+  }
+  const live=await within(liveZappyTracking(ship),1800,{state:'unavailable'});
   if(live.state==='live'){
     orderBody.delivered_at=live.parcel.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...live.parcel,tracking_source:'Zappy',tracking_checked_at:live.checked_at},order:orderBody}};
   }
-  const fallback=await fallbackPromise;
-  if(fallback){
-    orderBody.delivered_at=fallback.delivered_at;
-    return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...fallback,tracking_source:'Shopify carrier events',tracking_checked_at:new Date().toISOString()},order:orderBody}};
-  }
   orderBody.delivered_at=null;
   const trackingNumber=String(ship.tracking_number||'').trim();
   const isNZPost=/nz\s*post|new zealand post/i.test(String(ship.carrier||''));
-  const trackingUrl=isNZPost&&trackingNumber?'https://www.nzpost.co.nz/tools/tracking?trackid='+encodeURIComponent(trackingNumber):ship.tracking_url;
+  const trackingUrl=ship.tracking_url||(isNZPost&&trackingNumber?'https://www.nzpost.co.nz/tools/tracking/item/'+encodeURIComponent(trackingNumber):null);
   return {status:200,body:{ok:true,tracking_available:false,shipment:{...ship,tracking_url:trackingUrl,status:live.state==='no_scans'?'Awaiting courier scan':'Tracking update unavailable',delivered_at:null,last_event_at:null,events:[],tracking_refresh_state:live.state},order:orderBody}};
 }
 
