@@ -3,7 +3,7 @@ import {liveZappyTracking} from './zappy_tracking.mjs';
 import {liveShopifyShipment} from './shopify_tracking.mjs';
 import {closeChatNowByReference} from './chat_lifecycle.mjs';
 import {q} from './db.mjs';
-import {subscribeMarketingCustomer} from './shopify.mjs';
+import {subscribeMarketingCustomer,gql} from './shopify.mjs';
 import {sendSignupDiscountEmail,sendSignupOwnerNotification,sendWelcomeStory} from './email.mjs';
 import {getChatSettings,generateAiReply,chatIntegrationStatus} from './ai_chat.mjs';
 import {sendStaffChatMessage} from './whatsapp.mjs';
@@ -111,7 +111,7 @@ export async function proxyTracking(url){
     )=$${params.length}`);
   }
 
-  const orderRow=(await q(`SELECT o.id AS order_id,o.shopify_order_id,o.order_name,o.fulfillment_status,o.financial_status,o.total_price,o.currency,o.created_at_shopify,o.shipping_method,o.fulfilled_at
+  const orderRow=(await q(`SELECT o.id AS order_id,o.shopify_order_id,o.order_name,o.fulfillment_status,o.financial_status,o.total_price,o.currency,o.created_at_shopify,o.shipping_method,o.fulfilled_at,c.first_name,c.last_name
     FROM orders o
     LEFT JOIN customers c ON c.id=o.customer_id
     WHERE ${where.join(' AND ')}
@@ -141,6 +141,27 @@ export async function proxyTracking(url){
     items:items.rows
   };
 
+  // Fetch order-specific shipping details only after successful customer verification.
+  orderBody.customer_name=[orderRow.first_name,orderRow.last_name].filter(Boolean).join(' ')||null;
+  orderBody.delivery_address=null;
+  const deliveryId=String(orderRow.shopify_order_id||'');
+  const deliveryGid=/^\d+$/.test(deliveryId)?'gid://shopify/Order/'+deliveryId:deliveryId;
+  if(/^gid:\/\/shopify\/Order\/\d+$/.test(deliveryGid)){
+    let timer;
+    try{
+      const details=await Promise.race([
+        gql('query OrderDelivery($id:ID!){order(id:$id){id shippingAddress{name address1 address2 city province zip country company} customer{firstName lastName}}}',{id:deliveryGid}),
+        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),2200);})
+      ]);
+      const verified=details?.order;
+      if(verified?.id===deliveryGid){
+        const address=verified.shippingAddress;
+        orderBody.customer_name=[verified.customer?.firstName,verified.customer?.lastName].filter(Boolean).join(' ')||orderBody.customer_name||address?.name||null;
+        orderBody.delivery_address=address?[address.company,address.address1,address.address2,[address.city,address.province,address.zip].filter(Boolean).join(' '),address.country].filter(Boolean).join('\n')||null:null;
+      }
+    }catch(e){console.warn('Order delivery details unavailable:',e?.name||'Error');}
+    finally{clearTimeout(timer);}
+  }
   const shippingMethod=String(orderRow.shipping_method||'').trim();
   const isHamiltonLocal=/free delivery within hamilton/i.test(shippingMethod);
   const fulfilled=String(orderRow.fulfillment_status||'').toUpperCase()==='FULFILLED';
