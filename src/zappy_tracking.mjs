@@ -102,7 +102,7 @@ export async function liveZappyTracking(ship){
       const referenceMatches=!!returnedRef&&normalizeRef(returnedRef)===normalizeRef(carrierTracking);
       const parcel=r.ok&&referenceMatches?parseZappy(d):null;
       console.log('Zappy response summary:',JSON.stringify({http:r.status,success:d.isSuccess===true,code:Number(d.statusCode)||null,events:Array.isArray(d.data?.trackingInfos)?d.data.trackingInfos.length:null,carrierReferencePresent:!!d.data?.carrierTrackingRef}));
-      const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:'no_scans'};
+      const value=parcel?{state:'live',parcel,checked_at:new Date().toISOString()}:{state:!r.ok||d.isSuccess!==true||!referenceMatches?'unavailable':'no_scans'};
       if(cache.size>=500)cache.delete(cache.keys().next().value);
       cache.set(cacheKey,{at:Date.now(),value});
       console.log('Zappy tracking lookup:',value.state);
