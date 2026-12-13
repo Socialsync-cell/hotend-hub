@@ -13,7 +13,15 @@ test('staff handover with simulated Meta callbacks',async t=>{
   const sql=readFileSync(new URL('../sql/001_init.sql',import.meta.url),'utf8');
   await db.exec(sql);
   await db.exec(sql);
-  const q=globalThis.testQuery=(s,p=[])=>db.query(s,p);
+  let beforePost;
+  const q=globalThis.testQuery=async(s,p=[])=>{
+    if(beforePost&&s.includes('WITH target AS')){
+      const change=beforePost;
+      beforePost=null;
+      await change();
+    }
+    return db.query(s,p);
+  };
   const hooks=registerHooks({load(url,ctx,next){
     if(url.endsWith('/src/db.mjs'))return {format:'module',shortCircuit:true,source:'export const q=globalThis.testQuery;'};
     return next(url,ctx);
@@ -58,12 +66,12 @@ test('staff handover with simulated Meta callbacks',async t=>{
   await hook({statuses:[{id:'out2',status:'delivered'},{id:'out1',status:'failed'}]});
   assert.ok((await state()).whatsapp_notified_at);
   assert.equal((await state()).whatsapp_notify_error,null);
-  assert.equal((await incoming('a','Hello')).pending,1);
-  const first=posted.at(-1).interactive.action.buttons[0].reply;
-  assert.deepEqual(await messages(),[]);
-  assert.equal((await tap('b',first)).bridged,1);
-  assert.equal((await tap('b',first)).duplicate,1);
-  assert.equal((await tap('c',first)).unmapped,1);
+  const before=posted.length;
+  assert.equal((await incoming('early','Previous customer',{timestamp:Math.floor(Date.now()/1000)-60})).unmapped,1);
+  assert.equal((await incoming('a','Hello')).bridged,1);
+  assert.equal((await incoming('a','Hello')).duplicate,1);
+  assert.equal(posted.length,before+1); // Only the stale message produced a notice.
+  assert.ok(!posted.at(-1).interactive);
   assert.deepEqual(await messages(),[{id:1,message:'Hello'}]);
   assert.equal((await incoming('d','Reply',{context:{id:'out2'}})).bridged,1);
   assert.equal((await incoming('e','Wrong',{context:{id:'missing'}})).unmapped,1);
@@ -72,17 +80,45 @@ test('staff handover with simulated Meta callbacks',async t=>{
   assert.equal((await incoming('g','Second')).pending,1);
   const choices=posted.at(-1).interactive.action.buttons;
   assert.equal(choices.length,2);
-  assert.equal((await tap('h',choices.find(b=>b.reply.title==='CHAT-TWO').reply)).bridged,1);
+  const second=choices.find(b=>b.reply.title==='CHAT-TWO').reply;
+  assert.equal((await tap('h',second)).bridged,1);
+  assert.equal((await tap('h',second)).duplicate,1);
+  assert.equal((await tap('h2',second)).unmapped,1);
   assert.deepEqual((await messages()).at(-1),{id:2,message:'Second'});
-  await incoming('i','CHAT-TWO: should not post');
-  const old=posted.at(-1).interactive.action.buttons[0].reply;
-  await q('UPDATE chat_sessions SET closed_at=NOW() WHERE id=2');
-  await tap('j',old);
+  assert.equal((await incoming('named','CHAT-TWO: Direct')).bridged,1);
+  assert.deepEqual((await messages()).at(-1),{id:2,message:'Direct'});
   await incoming('k','expired');
   const expired=posted.at(-1).interactive.action.buttons[0].reply;
   await q("UPDATE whatsapp_staff_inbox SET processed_at=NOW()-INTERVAL '11 minutes' WHERE message_id='k'");
-  await tap('l',expired);
-  assert.equal((await messages()).length,3);
+  assert.equal((await tap('l',expired)).unmapped,1);
+  assert.equal((await incoming('i','should not post')).pending,1);
+  const old=posted.at(-1).interactive.action.buttons.find(b=>b.reply.title==='CHAT-TWO').reply;
+  await q('UPDATE chat_sessions SET closed_at=NOW() WHERE id=2');
+  assert.equal((await tap('j',old)).unmapped,1);
+  assert.equal((await incoming('wrongref','CHAT-TWO: Never redirect')).unmapped,1);
+  assert.equal((await messages()).length,4);
+  // The candidate set can change after the first SELECT but before the write.
+  beforePost=()=>q('UPDATE chat_sessions SET closed_at=NULL WHERE id=2');
+  assert.equal((await incoming('join','New arrival')).pending,1);
+  assert.equal(posted.at(-1).interactive.action.buttons.length,2);
+  await q('UPDATE chat_sessions SET closed_at=NOW() WHERE id=2');
+  beforePost=()=>q('UPDATE chat_sessions SET closed_at=CASE WHEN id=1 THEN NOW() ELSE NULL END WHERE id IN (1,2)');
+  assert.equal((await incoming('swap','No redirection')).unmapped,1);
+  assert.equal((await messages()).length,4);
+  await q('UPDATE chat_sessions SET closed_at=CASE WHEN id=2 THEN NOW() ELSE NULL END WHERE id IN (1,2)');
+  const noPrompt=posted.length;
+  for(const id of ['one','two','three'])assert.equal((await incoming(id,id)).bridged,1);
+  assert.equal(posted.length,noPrompt);
+  assert.deepEqual((await messages()).slice(-3).map(m=>m.id),[1,1,1]);
+  await q("INSERT INTO chat_sessions(reference,needs_human) VALUES('CHAT-THREE',true),('CHAT-FOUR',true),('CHAT-FIVE',true)");
+  for(const id of [3,4,5])await sendStaffEscalation(id);
+  assert.equal((await incoming('many','Pick from list')).pending,1);
+  const list=posted.at(-1).interactive;
+  assert.equal(list.type,'list');
+  const selection=list.action.sections[0].rows.find(r=>r.title==='CHAT-FOUR');
+  assert.equal((await incoming('pick','',{type:'interactive',interactive:{list_reply:selection}})).bridged,1);
+  assert.deepEqual((await messages()).at(-1),{id:4,message:'Pick from list'});
+  await q('UPDATE chat_sessions SET closed_at=NOW() WHERE id>=3');
   assert.equal(await manageTemplate('111111',true),'PENDING');
   await q('DELETE FROM whatsapp_staff_inbox');
   status='APPROVED';
@@ -104,5 +140,7 @@ test('staff handover with simulated Meta callbacks',async t=>{
   assert.equal((await incoming('n','close',{context:{id:'out2'}})).bridged,1);
   assert.equal((await state()).needs_human,false);
   assert.equal((await incoming('o','late',{context:{id:'out2'}})).unmapped,1);
-  assert.equal((await messages()).length,3);
+  assert.equal((await incoming('zero','No one waiting')).unmapped,1);
+  assert.ok(!posted.at(-1).interactive);
+  assert.equal((await messages()).length,8);
 });

@@ -13,7 +13,7 @@ async function active(staff,context,ref){
       AND ($2::text IS NULL OR s.reference=$2)
       AND EXISTS (SELECT 1 FROM whatsapp_staff_bridges b WHERE b.staff_phone=$1
         AND b.session_id=s.id AND ($3::text IS NULL OR b.outbound_message_id=$3))
-    ORDER BY s.last_activity_at DESC LIMIT 4`,[staff,ref,context])).rows;
+    ORDER BY s.last_activity_at DESC LIMIT 11`,[staff,ref,context])).rows;
 }
 
 async function remember(m,token=null,draft=null,choices=null){
@@ -25,10 +25,16 @@ async function remember(m,token=null,draft=null,choices=null){
 
 // Claim the event, consume the optional one-time choice and post in a single transaction.
 // No fallback to a different session if a chat closes between selection and submission.
-async function post(m,id,body,token=null){
+async function post(m,id,body,token=null,automatic=false){
   const result=await q(`WITH target AS (
       SELECT id FROM chat_sessions s WHERE id=$1 AND needs_human AND closed_at IS NULL
-        AND EXISTS(SELECT 1 FROM whatsapp_staff_bridges WHERE session_id=s.id AND staff_phone=$2)
+        AND EXISTS(SELECT 1 FROM whatsapp_staff_bridges WHERE session_id=s.id AND staff_phone=$2
+          AND (NOT $8::boolean OR created_at < $4::timestamptz + INTERVAL '1 second'))
+        AND (NOT $8::boolean OR NOT EXISTS (
+          SELECT 1 FROM chat_sessions other WHERE other.id<>s.id
+            AND other.needs_human AND other.closed_at IS NULL
+            AND EXISTS (SELECT 1 FROM whatsapp_staff_bridges b WHERE b.session_id=other.id AND b.staff_phone=$2)
+        ))
       FOR UPDATE
     ), claim AS (
       INSERT INTO whatsapp_staff_inbox(message_id,staff_phone,received_at)
@@ -49,7 +55,7 @@ async function post(m,id,body,token=null){
     UPDATE chat_sessions SET last_activity_at=NOW(),needs_human=($6<>'SYSTEM'),ai_draft=NULL
     WHERE id IN (SELECT session_id FROM posted) RETURNING reference`,
     [id,m.from,m.messageId,m.timestamp,token,/^(close|close chat|end chat)$/i.test(body)?'SYSTEM':'HOTEND',
-      /^(close|close chat|end chat)$/i.test(body)?'Human support has ended. Hotend AI is available if you need anything else.':body]);
+      /^(close|close chat|end chat)$/i.test(body)?'Human support has ended. Hotend AI is available if you need anything else.':body,automatic]);
   return result.rows[0]?.reference;
 }
 
@@ -89,19 +95,27 @@ export async function routeStaff(m,{tell,buttons,show}){
   }
   const refs=[...new Set(m.text.toUpperCase().match(/\bCHAT-[A-Z0-9]+\b/g)||[])];
   if(refs.length>1)return notice('No reply sent. Use one chat reference at a time.');
-  const rows=await active(m.from,m.contextId||null,refs[0]||null);
-  if(!rows.length||rows.length>3)return notice('No reply sent. Send CHATS for active handovers or open Hotend Hub → Chats.');
+  let rows=await active(m.from,m.contextId||null,refs[0]||null);
+  if(!rows.length)return notice('No reply sent. Send CHATS for active handovers or open Hotend Hub → Chats.');
   const body=m.text.replace(/^CHAT-[A-Z0-9]+\b[\s:,-]*/i,'').trim();
   if(!body)return notice('No reply sent. Include your reply after the chat reference.');
-  if(m.contextId&&rows.length===1){
-    if((await q("SELECT 1 FROM whatsapp_staff_bridges WHERE outbound_message_id=$1 AND alert_kind='template'",[m.contextId])).rows.length){
+  if(rows.length===1){
+    if(m.contextId&&(await q("SELECT 1 FROM whatsapp_staff_bridges WHERE outbound_message_id=$1 AND alert_kind='template'",[m.contextId])).rows.length){
       return notice('No reply sent. Send CHATS and reply to the conversation you want to answer.');
     }
-    const ref=await post(m,rows[0].id,body);
+    // Only infer a destination for plain messages. Recheck uniqueness at write time.
+    const automatic=!m.contextId&&!refs.length;
+    const ref=await post(m,rows[0].id,body,null,automatic);
     if(ref)return 'bridged';
-    return notice('This chat is no longer active. Send CHATS to refresh.');
+    if(!automatic)return notice('This chat is no longer active. Send CHATS to refresh.');
+    const original=rows[0].id;
+    rows=await active(m.from,null,null);
+    // Never silently switch to a different customer after a concurrent close.
+    if(rows.length<2||!rows.some(row=>row.id===original)){
+      return notice('No reply sent. The active chat changed. Send CHATS to refresh.');
+    }
   }
-  // Never infer intent from an unquoted "hi" sent to reopen the WhatsApp window.
+  if(rows.length>10)return notice('More than 10 chats are open. Use Reply on the correct alert or start your message with the chat reference.');
   const token=randomUUID();
   if(!await remember(m,token,body,rows.map(row=>row.id)))return 'duplicate';
   const preview=Array.from(body);

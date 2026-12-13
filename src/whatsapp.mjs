@@ -31,7 +31,7 @@ function inboundMessages(body){
         else if(m.type==='interactive')text=m.interactive?.button_reply?.title||m.interactive?.list_reply?.title||'';
         else text=`[${m.type||'message'} received]`;
         out.push({
-          from:digits(m.from),type:m.type,buttonId:m.interactive?.button_reply?.id,
+          from:digits(m.from),type:m.type,buttonId:m.interactive?.button_reply?.id||m.interactive?.list_reply?.id,
           businessId:String(entry.id||''),
           messageId:String(m.id||''),
           contextId:String(m.context?.id||''),
@@ -246,7 +246,11 @@ export async function processWhatsAppWebhook(rawBody){
   const staff=digits(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE);
   const counts={bridged:0,unmapped:0,pending:0,command:0,duplicate:0,senderMismatch:0,stale:0};
   for(const m of messages){
-    if(!settings.whatsapp_enabled||!staff||m.from!==staff){counts.senderMismatch++;continue;}
+    if(!settings.whatsapp_enabled||!staff||m.from!==staff||!/^\d{5,30}$/.test(m.businessId)||
+        (settings.whatsapp_business_id&&settings.whatsapp_business_id!==m.businessId)){
+      counts.senderMismatch++;
+      continue;
+    }
     if(!settings.whatsapp_business_id&&/^\d{5,30}$/.test(m.businessId)){
       await q('UPDATE chat_settings SET whatsapp_business_id=$1 WHERE id=1 AND whatsapp_business_id IS NULL',[m.businessId]);
     }
@@ -257,7 +261,10 @@ export async function processWhatsAppWebhook(rawBody){
       },
       show:id=>handover(id,'view'),
       buttons:(body,buttons)=>graphSend({messaging_product:'whatsapp',to:staff,type:'interactive',
-        interactive:{type:'button',body:{text:body},action:{buttons}}})
+        interactive:buttons.length<=3
+          ? {type:'button',body:{text:body},action:{buttons}}
+          : {type:'list',body:{text:body},action:{button:'Choose chat',
+              sections:[{title:'Open chats',rows:buttons.map(button=>button.reply)}]}}})
     });
     counts[outcome]++;
   }

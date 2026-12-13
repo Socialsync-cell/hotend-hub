@@ -600,7 +600,7 @@ export async function chatSettingsPage({settings={},integration={},csrf='',alert
         <label>Staff WhatsApp number<input name="whatsapp_staff_phone" value="${esc(settings.whatsapp_staff_phone||settings.whatsapp_phone||'')}" placeholder="6427..."></label>
         <label>Approved template name<input name="whatsapp_template_name" value="${esc(settings.whatsapp_template_name||'')}" placeholder="human_handoff_alert"></label>
         <label>Template language<input name="whatsapp_template_language" value="${esc(settings.whatsapp_template_language||'en')}" placeholder="en"></label>
-        <div class="wide muted">Use WhatsApp’s Reply on an alert to respond directly. For a separate message, choose the correct chat on the confirmation prompt within 10 minutes. Send CHATS to refresh open handovers.</div>
+        <div class="wide muted">With one active staff chat, your WhatsApp messages go straight to that customer. When several are open, choose the chat within 10 minutes or use Reply on its alert. Send CHATS to review open handovers without messaging a customer.</div>
         <label class="wide check"><input type="checkbox" name="whatsapp_backup_email" ${settings.whatsapp_backup_email?'checked':''}> Email the store team if a WhatsApp alert fails</label>
         <div class="wide muted">Goes to ${esc(process.env.SIGNUP_NOTIFY_EMAIL||process.env.EMAIL_REPLY_TO||'info@hotend.co.nz')} at most once per chat every 30 minutes. The email contains no transcript.</div>
       </div>
