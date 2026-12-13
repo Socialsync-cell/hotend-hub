@@ -197,7 +197,7 @@ export async function proxyTracking(url){
   const shopifyId=String(orderRow.shopify_order_id||'');
   const orderGid=/^\d+$/.test(shopifyId)?'gid://shopify/Order/'+shopifyId:shopifyId;
   console.log('Tracking proxy: verified order, requesting shipment sources');
-  const primary=await within(liveShopifyShipment(orderGid,ship.tracking_number),4500,null);
+  const primary=await within(liveShopifyShipment(orderGid,ship.tracking_number,ship.id),4500,null);
   if(primary){
     orderBody.delivered_at=primary.delivered_at;
     return {status:200,body:{ok:true,tracking_available:true,shipment:{...ship,...primary,carrier:primary.carrier||ship.carrier,tracking_url:primary.tracking_url||ship.tracking_url,tracking_source:'Shopify',tracking_checked_at:new Date().toISOString()},order:orderBody}};
