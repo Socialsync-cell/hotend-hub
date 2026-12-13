@@ -1,7 +1,7 @@
 import {q} from './db.mjs';
 
 export async function listChatSessions(limit=100){
-  return (await q(`SELECT s.id,s.reference,s.mode,s.marketing_opt_in,s.started_at,s.last_activity_at,s.closed_at,
+  return (await q(`SELECT s.id,s.reference,s.mode,s.marketing_opt_in,s.started_at,s.last_activity_at,s.closed_at,s.needs_human,s.whatsapp_notify_error,
       c.id customer_id,c.email,c.first_name,c.last_name,
       (SELECT message FROM chat_messages m WHERE m.session_id=s.id ORDER BY m.id DESC LIMIT 1) last_message,
       (SELECT COUNT(*)::int FROM chat_messages m WHERE m.session_id=s.id) message_count

@@ -13,7 +13,9 @@ import {createCampaign,updateCampaign,deleteCampaign,duplicateCampaign,listCampa
 import {listPopups,updatePopup,togglePopup,deletePopup} from './popups.mjs';
 import {listChatSessions,getChatSession,replyToChat,setChatClosed} from './chats.mjs';
 import {getChatSettings,updateChatSettings,chatIntegrationStatus,generateAiReply,saveAiSummary} from './ai_chat.mjs';
-import {verifyWhatsAppWebhook,processWhatsAppWebhook} from './whatsapp.mjs';
+import {pruneStaffInbox} from './wa_replies.mjs';
+import {manageTemplate,alertName,alertText} from './wa_template.mjs';
+import {verifyWhatsAppWebhook,processWhatsAppWebhook,validWhatsAppSignature} from './whatsapp.mjs';
 import {listShipments,getShipment,findPublicShipment,trackingStats} from './tracking.mjs';
 import {processNzPostWebhook} from './carriers.mjs';
 import {listCustomers,getCustomerProfile,customerStats} from './customers.mjs';
@@ -53,6 +55,7 @@ setInterval(async()=>{if(campaignBusy)return;campaignBusy=true;try{await process
 setInterval(async()=>{
   try{
     const result=await processChatLifecycle();
+    await pruneStaffInbox();
     if(result.humanClosed||result.humanTranscripts||result.humanTranscriptFailed||result.aiClosed||result.transcripts||result.transcriptFailed){
       console.log('Chat lifecycle processor',result);
     }
@@ -245,6 +248,7 @@ http.createServer(async(req,res)=>{
 
   if(req.method==='POST'&&url.pathname==='/webhooks/whatsapp'){
     const rawBody=await readBody(req,512*1024);
+    if(!validWhatsAppSignature(rawBody,req.headers['x-hub-signature-256']))return send(res,403,'Signature mismatch','text/plain');
     const result=await processWhatsAppWebhook(rawBody);
     return send(res,result.ok?200:400,result.ok?'EVENT_RECEIVED':(result.error||'ERROR'),'text/plain');
   }
@@ -674,21 +678,38 @@ http.createServer(async(req,res)=>{
     return send(res,200,await (await import('./ui.mjs')).publicTrackingPage({shipment,searched,order,email,phone}),'text/html');
   }
 
+  if(url.pathname==='/chat-settings'||url.pathname.startsWith('/chat-settings/')){
+    const csrf=crypto.createHmac('sha256',adminSessionSecret()).update('chat-settings:'+parseCookies(req).hotend_hub_admin).digest('hex');
+    if(req.method==='POST'&&url.pathname==='/chat-settings/template'){
+      const form=new URLSearchParams((await readBody(req,8192)).toString('utf8'));
+      if(form.get('csrf')!==csrf)return send(res,403,'Invalid form','text/plain');
+      let message;
+      try{
+        const settings=await getChatSettings();
+        if(settings.whatsapp_template_name&&settings.whatsapp_template_name!==alertName)throw Error('A custom template is already configured.');
+        const status=await manageTemplate(form.get('business_id'),form.get('action')==='submit');
+        message=status==='APPROVED'?'Approved template enabled.':status==='NOT_FOUND'?'Template not found. Submit it for approval.':'Meta template status • '+status;
+      }catch(e){message='Template setup failed. '+e.message;}
+      res.writeHead(303,{Location:'/chat-settings?message='+encodeURIComponent(message)});return res.end();
+    }
   if(req.method==='GET'&&url.pathname==='/chat-settings'){
     const settings=await getChatSettings();
     const integration=chatIntegrationStatus(settings);
-    return send(res,200,await (await import('./ui.mjs')).chatSettingsPage({settings,integration,message:url.searchParams.get('message')||''}),'text/html');
+    return send(res,200,await (await import('./ui.mjs')).chatSettingsPage({settings,integration,csrf,alertText,alertName,message:url.searchParams.get('message')||''}),'text/html');
   }
 
   if(req.method==='POST'&&url.pathname==='/chat-settings/update'){
     const raw=(await readBody(req,64*1024)).toString('utf8');
     const data=Object.fromEntries(new URLSearchParams(raw).entries());
     try{
+      if(data.csrf!==csrf)return send(res,403,'Invalid form. Refresh Chat Settings.','text/plain');
       await updateChatSettings(data);
       res.writeHead(303,{Location:'/chat-settings?message='+encodeURIComponent('Chat settings updated.')});return res.end();
     }catch(e){
       res.writeHead(303,{Location:'/chat-settings?message='+encodeURIComponent('Chat settings update failed: '+e.message)});return res.end();
     }
+  }
+
   }
 
   if(req.method==='POST'&&url.pathname==='/chats/ai-draft'){

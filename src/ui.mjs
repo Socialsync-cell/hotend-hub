@@ -228,6 +228,7 @@ export async function chatsPage({sessions=[],selected=null,message=''}) {
   const sessionRows=sessions.length?sessions.map(s=>`
     <a class="session ${selected?.id===s.id?'active':''}" href="/chats?id=${s.id}">
       <div class="session-top"><strong>${esc(s.first_name||s.email||s.reference)}</strong><span class="pill ${s.closed_at?'closed':'open'}">${s.closed_at?'Closed':'Open'}</span></div>
+      ${!s.closed_at&&s.needs_human&&s.whatsapp_notify_error?'<strong style="color:#b42318">WhatsApp alert failed</strong>':''}
       <div class="muted">${esc(s.reference)} · ${Number(s.message_count||0)} messages</div>
       <div class="preview">${esc((s.last_message||'').slice(0,120))}</div>
     </a>`).join(''):'<div class="muted">No chats yet.</div>';
@@ -242,7 +243,8 @@ export async function chatsPage({sessions=[],selected=null,message=''}) {
         <button class="btn secondary" type="submit">${selected.closed_at?'Reopen':'Close'}</button>
       </form>
     </div>
-    ${selected.needs_human?'<div class="handoff"><strong>Human follow-up requested</strong><div class="muted">AI has marked this conversation for staff attention.</div></div>':''}
+    ${selected.whatsapp_notify_error?'<div class="handoff"><strong>WhatsApp alert failed</strong><div>'+esc(selected.whatsapp_notify_error)+'</div></div>':''}
+    ${selected.needs_human&&!selected.closed_at?'<div class="handoff"><strong>Human follow-up requested</strong><div class="muted">AI has marked this conversation for staff attention.</div></div>':''}
     ${selected.ai_summary?`<div class="ai-box"><strong>AI summary</strong><div style="white-space:pre-wrap">${esc(selected.ai_summary)}</div></div>`:''}
     <div class="ai-actions">
       <form method="post" action="/chats/ai-draft"><input type="hidden" name="id" value="${selected.id}"><button class="btn secondary" type="submit">Generate AI draft</button></form>
@@ -564,7 +566,7 @@ export async function automationsPage({rules=[],message=''}) {
   </div></body></html>`;
 }
 
-export async function chatSettingsPage({settings={},integration={},message=''}) {
+export async function chatSettingsPage({settings={},integration={},csrf='',alertText='',alertName='',message=''}) {
   return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Hotend Hub Chat Settings</title><style>
   *{box-sizing:border-box}body{margin:0;background:#fffcf7;color:#172033;font-family:system-ui,-apple-system,Segoe UI,sans-serif}.top{background:#0b2748;color:#fff;padding:18px 24px;display:flex;align-items:center;justify-content:space-between;gap:18px}.brand{font-size:26px;font-weight:900}.brand span{color:#f5b51b}.top nav{display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}.top a{color:#fff;text-decoration:none}.wrap{max-width:920px;margin:auto;padding:24px}.panel{background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:20px;margin-bottom:16px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.wide{grid-column:1/-1}label{font-weight:700}input,select,textarea{width:100%;margin-top:6px;border:1px solid #cbd5e1;border-radius:10px;padding:10px;font:inherit}textarea{min-height:90px}.check{display:flex;align-items:center;gap:8px}.check input{width:auto;margin:0}.btn{background:#f5b51b;color:#0b2748;border:0;border-radius:10px;padding:11px 15px;font-weight:900;cursor:pointer}.state{display:inline-block;font-size:11px;font-weight:900;padding:5px 9px;border-radius:999px}.state.ok{background:#dcfce7;color:#166534}.state.bad{background:#fee2e2;color:#991b1b}.muted{color:#667085;font-size:13px}.msg{background:#eef6ff;border:1px solid #bfdbfe;padding:12px 14px;border-radius:10px;margin-bottom:16px}@media(max-width:700px){.grid{grid-template-columns:1fr}.wide{grid-column:auto}.top{align-items:flex-start;flex-direction:column}.top nav{justify-content:flex-start}}
   </style></head><body><div class="top"><div class="brand">HOTEND <span>HUB</span></div><nav><a href="/">Dashboard</a><a href="/customers">Customers</a><a href="/reviews-admin">Reviews</a><a href="/automations">Automations</a><a href="/marketing">Marketing</a><a href="/popups">Popups</a><a href="/chats">Chats</a><a href="/chat-settings">Chat Settings</a><a href="/tracking-admin">Tracking</a><a href="/setup">Setup</a><a href="/auth/logout">Log out</a></nav></div>
@@ -577,6 +579,7 @@ export async function chatSettingsPage({settings={},integration={},message=''}) 
     </div>
 
     <form class="panel" method="post" action="/chat-settings/update">
+      <input type="hidden" name="csrf" value="${esc(csrf)}">
       <h2>AI support</h2>
       <div class="grid">
         <label>AI mode
@@ -595,11 +598,26 @@ export async function chatSettingsPage({settings={},integration={},message=''}) 
       <div class="grid">
         <label class="wide check"><input type="checkbox" name="whatsapp_enabled" ${settings.whatsapp_enabled?'checked':''}> Send human-escalation alerts to my WhatsApp</label>
         <label>Staff WhatsApp number<input name="whatsapp_staff_phone" value="${esc(settings.whatsapp_staff_phone||settings.whatsapp_phone||'')}" placeholder="6427..."></label>
-        <label>Template name (optional)<input name="whatsapp_template_name" value="${esc(settings.whatsapp_template_name||'')}" placeholder="human_handoff_alert"></label>
+        <label>Approved template name<input name="whatsapp_template_name" value="${esc(settings.whatsapp_template_name||'')}" placeholder="human_handoff_alert"></label>
         <label>Template language<input name="whatsapp_template_language" value="${esc(settings.whatsapp_template_language||'en')}" placeholder="en"></label>
-        <div class="wide muted">If Meta allows a normal service-window message, Hotend Hub sends the full chat alert directly. Outside that window, an approved WhatsApp template can be used as fallback. Customers never see a WhatsApp button.</div>
+        <div class="wide muted">Use WhatsApp’s Reply on an alert to respond directly. For a separate message, choose the correct chat on the confirmation prompt within 10 minutes. Send CHATS to refresh open handovers.</div>
+        <label class="wide check"><input type="checkbox" name="whatsapp_backup_email" ${settings.whatsapp_backup_email?'checked':''}> Email the store team if a WhatsApp alert fails</label>
+        <div class="wide muted">Goes to ${esc(process.env.SIGNUP_NOTIFY_EMAIL||process.env.EMAIL_REPLY_TO||'info@hotend.co.nz')} at most once per chat every 30 minutes. The email contains no transcript.</div>
       </div>
       <p><button class="btn" type="submit">Save Chatbox settings</button></p>
+    </form>
+    <form class="panel" method="post" action="/chat-settings/template">
+      <input type="hidden" name="csrf" value="${esc(csrf)}">
+      <h2>WhatsApp alerts outside 24 hours</h2>
+      <span class="state ${settings.whatsapp_template_name?'ok':'bad'}">${esc(settings.whatsapp_template_name?'Configured • '+settings.whatsapp_template_name:settings.whatsapp_template_status||'No template configured')}</span>
+      <p>Meta requires an approved template after 24 hours without a staff message. The setup below checks ${esc(alertName)} in US English and enables it once approved.</p>
+      <blockquote style="margin:14px 0;padding:14px;background:#f2f6fb;border-radius:10px">${esc(alertText)}</blockquote>
+      <label>WhatsApp Business Account ID<input name="business_id" required inputmode="numeric" pattern="[0-9]{5,30}" value="${esc(settings.whatsapp_business_id||'')}"></label>
+      <p class="muted">This ID fills in after a matching delivery update. You can also find it in WhatsApp Manager. The access token needs whatsapp_business_management. Submitting sends the text above to Meta for review. Pending approvals are checked again on the next handover outside the window.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn" name="action" value="check">Check and enable if approved</button>
+        <button class="btn" style="background:#0b2748;color:white" name="action" value="submit">Submit to Meta for approval</button>
+      </div>
     </form>
   </div></body></html>`;
 }

@@ -1,3 +1,6 @@
+import {createHmac,timingSafeEqual} from 'node:crypto';
+import {routeStaff} from './wa_replies.mjs';
+import {manageTemplate} from './wa_template.mjs';
 import {q} from './db.mjs';
 
 export function whatsappReady(){
@@ -19,17 +22,17 @@ function inboundMessages(body){
   for(const entry of body?.entry||[]){
     for(const change of entry?.changes||[]){
       const value=change?.value||{};
-      const contacts=value.contacts||[];
+      if(String(value.metadata?.phone_number_id||'')!==process.env.WHATSAPP_PHONE_NUMBER_ID)continue;
       for(const m of value.messages||[]){
-        const contact=contacts.find(c=>c.wa_id===m.from)||contacts[0]||{};
+        if(!Number.isFinite(Number(m.timestamp))||Number(m.timestamp)<=0||Number(m.timestamp)>1e11)continue;
         let text='';
         if(m.type==='text')text=m.text?.body||'';
         else if(m.type==='button')text=m.button?.text||'';
         else if(m.type==='interactive')text=m.interactive?.button_reply?.title||m.interactive?.list_reply?.title||'';
         else text=`[${m.type||'message'} received]`;
         out.push({
-          from:digits(m.from),
-          name:String(contact?.profile?.name||'WhatsApp'),
+          from:digits(m.from),type:m.type,buttonId:m.interactive?.button_reply?.id,
+          businessId:String(entry.id||''),
           messageId:String(m.id||''),
           contextId:String(m.context?.id||''),
           timestamp:m.timestamp?new Date(Number(m.timestamp)*1000).toISOString():new Date().toISOString(),
@@ -44,19 +47,23 @@ function inboundMessages(body){
 async function graphSend(payload){
   if(!whatsappReady())return {ok:false,skipped:'whatsapp_credentials_missing'};
   const graphStartedAt=Date.now();
-  const r=await fetch(`https://graph.facebook.com/v26.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,{
-    method:'POST',
+  let r,raw;
+  try{
+  r=await fetch(`https://graph.facebook.com/v26.0/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,{
+    method:'POST',signal:AbortSignal.timeout(8000),
     headers:{
       'Authorization':'Bearer '+process.env.WHATSAPP_ACCESS_TOKEN,
       'Content-Type':'application/json'
     },
     body:JSON.stringify(payload)
   });
-  const raw=await r.text();
+  raw=await r.text();
+  }catch{return {ok:false,error:'WhatsApp connection failed'};}
   console.log('WhatsApp Graph timing',{ms:Date.now()-graphStartedAt,status:r.status});
-  if(!r.ok)return {ok:false,error:`WHATSAPP_${r.status}: ${raw.slice(0,1200)}`};
+
   let data={}; try{data=JSON.parse(raw)}catch{}
-  return {ok:true,id:data?.messages?.[0]?.id||null};
+  if(!r.ok||!data.messages?.[0]?.id)return {ok:false,error:'WhatsApp error '+(Number(data.error?.code)||r.status)};
+  return {ok:true,id:data.messages[0].id};
 }
 
 export async function sendWhatsAppMessage(to,text){
@@ -71,144 +78,129 @@ export async function sendWhatsAppMessage(to,text){
   });
 }
 
-export async function sendStaffEscalation(sessionId){
-  const settings=(await q(`SELECT whatsapp_enabled,whatsapp_staff_phone,whatsapp_phone,
-      whatsapp_template_name,whatsapp_template_language
-    FROM chat_settings WHERE id=1 LIMIT 1`)).rows[0]||{};
-  const staff=digits(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE);
-  const envStaff=digits(process.env.WHATSAPP_STAFF_PHONE);
-  const escalationEnabled=!!settings.whatsapp_enabled||!!envStaff;
-  if(!escalationEnabled||!staff){
-    console.error('WhatsApp escalation unavailable',{enabled:escalationEnabled,staffConfigured:!!staff});
-    return {ok:false,skipped:'staff_whatsapp_not_configured'};
-  }
-  if(!whatsappReady()){
-    console.error('WhatsApp escalation unavailable',{credentialsReady:false});
-    return {ok:false,skipped:'whatsapp_credentials_missing'};
-  }
+async function failed(id,error){
+  console.error('WhatsApp handover failed',{sessionId:id,error});
+  const result=await q(`UPDATE chat_sessions SET whatsapp_notify_error=$2,whatsapp_notified_at=NULL
+    WHERE id=$1 RETURNING reference,closed_at,needs_human`,[id,error]);
+  const session=result.rows[0];
+  if(!session?.needs_human||session.closed_at)return;
+  // An operator must opt in. Never email customers or include the transcript.
+  const backup=await q(`UPDATE chat_sessions SET whatsapp_backup_at=NOW() WHERE id=$1
+    AND (whatsapp_backup_at IS NULL OR whatsapp_backup_at<NOW()-INTERVAL '30 minutes')
+    AND EXISTS(SELECT 1 FROM chat_settings WHERE id=1 AND whatsapp_backup_email) RETURNING id`,[id]);
+  if(!backup.rows.length)return;
+  try{
+    const {sendEmail}=await import('./email.mjs');
+    const sent=await sendEmail({emailType:'STAFF_CHAT_ALERT',
+      to:process.env.SIGNUP_NOTIFY_EMAIL||process.env.EMAIL_REPLY_TO||'info@hotend.co.nz',
+      subject:'Hotend website chat needs attention',
+      html:'<p>WhatsApp could not deliver a staff alert. Open Hotend Hub → Chats to reply to chat #'+Number(id)+'.</p>'});
+    if(!sent.ok)console.error('Staff backup email failed',{sessionId:id});
+  }catch{console.error('Staff backup email failed',{sessionId:id});}
+}
 
+async function handover(sessionId,mode='alert'){
+  const settings=(await q('SELECT * FROM chat_settings WHERE id=1')).rows[0]||{};
+  const staff=digits(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE);
+  if(!settings.whatsapp_enabled||!staff||!whatsappReady()){
+    if(settings.whatsapp_enabled)await failed(sessionId,'Check staff number and WhatsApp credentials.');
+    return {ok:false,skipped:'staff_whatsapp_unavailable'};
+  }
   const session=(await q(`SELECT s.id,s.reference,c.first_name,c.last_name,c.email
     FROM chat_sessions s
     LEFT JOIN customers c ON c.id=s.customer_id
-    WHERE s.id=$1 LIMIT 1`,[Number(sessionId)])).rows[0];
+    WHERE s.id=$1 AND s.closed_at IS NULL AND s.needs_human LIMIT 1`,[Number(sessionId)])).rows[0];
   if(!session)return {ok:false,skipped:'chat_not_found'};
 
-  const firstName=String(session.first_name||'Customer').trim()||'Customer';
-  const transcriptRows=(await q(`SELECT sender,message FROM chat_messages
-    WHERE session_id=$1 ORDER BY id ASC`,[session.id])).rows;
-  const transcript=transcriptRows.map(row=>`[${row.sender}] ${String(row.message||'')}`).join('\n\n');
-  const intro=[
-    'Hotend website chat — human handover',
-    'Chat: '+session.reference,
-    'Customer: '+firstName,
-    'Email: '+(session.email||'No email'),
-    '',
-    'Full conversation:',
-    transcript||'(No messages)'
-  ].join('\n');
-
-  // A template can start a business-initiated conversation outside the 24-hour window.
-  // A successful text API response alone does not guarantee delivery.
-  const templateName=String(settings.whatsapp_template_name||'').trim();
-  const sendTemplate=()=>graphSend({
-    messaging_product:'whatsapp',
-    to:staff,
-    type:'template',
-    template:{
-      name:templateName,
-      language:{code:String(settings.whatsapp_template_language||'en')}
+  const inWindow=mode==='view'||(await q(`SELECT 1 FROM whatsapp_staff_inbox
+    WHERE staff_phone=$1 AND received_at>NOW()-INTERVAL '23 hours 55 minutes' LIMIT 1`,[staff])).rows.length>0;
+  let name=String(settings.whatsapp_template_name||'').trim();
+  let language=settings.whatsapp_template_language||'en';
+  if(!inWindow&&!name&&settings.whatsapp_template_status==='PENDING'){
+    try{
+      if(await manageTemplate(settings.whatsapp_business_id)==='APPROVED'){
+        const {alertName}=await import('./wa_template.mjs');
+        name=alertName;language='en_US';
+      }
+    }catch{console.warn('WhatsApp approval check unavailable');}
+  }
+  async function record(sent,kind){
+    if(!sent.ok){
+      if(kind==='text'&&name&&sent.error==='WhatsApp error 131047')return handover(session.id,'retry');
+      await failed(session.id,sent.error||'WhatsApp send failed');
+      return sent;
     }
-  });
-  // Never fall back from a rejected template to unapproved free-form text.
+    await q(`INSERT INTO whatsapp_staff_bridges(session_id,outbound_message_id,staff_phone,alert_kind)
+       VALUES($1,$2,$3,$4)`,[session.id,sent.id,staff,kind]);
+    await q(`UPDATE chat_sessions SET whatsapp_notified_at=NULL,whatsapp_notify_error=NULL WHERE id=$1`,[session.id]);
+    // A delivery receipt can beat the API response.
+    await q('UPDATE whatsapp_delivery_events SET session_id=$1 WHERE message_id=$2 AND session_id IS NULL',[session.id,sent.id]);
+    await reconcile(sent.id);
+    return sent;
+  }
+  if(mode==='retry'&&!name)return {ok:false,skipped:'no_template'};
+  if((!inWindow||mode==='retry')&&name){
+    if(mode==='followup'&&(await q(`SELECT 1 FROM whatsapp_staff_bridges WHERE session_id=$1
+      AND staff_phone=$2 AND alert_kind='template' AND created_at>NOW()-INTERVAL '30 minutes'
+      AND NOT EXISTS(SELECT 1 FROM whatsapp_delivery_events WHERE message_id=outbound_message_id AND status='failed')`,[session.id,staff])).rows.length){
+      return {ok:true,waitingForStaff:true};
+    }
+    const sent=await record(await graphSend({messaging_product:'whatsapp',to:staff,type:'template',
+      template:{name,language:{code:language}}}),'template');
+    return {...sent,viaTemplate:true};
+  }
+  // With no template, allow a text attempt for existing windows that predate this release.
+  const rows=(await q(`SELECT sender,message FROM chat_messages WHERE session_id=$1
+    AND ($2::boolean OR sender='CUSTOMER') ORDER BY id DESC LIMIT $3`,
+    [session.id,mode!=='followup',mode==='followup'?1:2147483647])).rows.reverse();
+  const intro=['Hotend • '+session.reference,'Use Reply on this message to answer. Send CHATS to refresh.',
+    'Customer: '+(session.first_name||'Customer')];
+  if(mode!=='followup')intro.push('Email: '+(session.email||'No email'));
+  const chars=Array.from(rows.map(row=>'['+row.sender+'] '+row.message).join('\n\n')||'(No messages)');
   let sent;
-  if(templateName){
-    // Approved templates have fixed Meta-reviewed content. Do not send unapproved
-    // transcript text outside the customer-service window.
-    sent=await sendTemplate();
-  }else{
-    console.warn('WhatsApp escalation template not configured',{sessionId:session.id});
-    // Preserve the complete conversation, using several WhatsApp messages if needed.
-    // Split at code-point boundaries so no section is silently truncated.
-    const characters=Array.from(intro);
-    const chunks=[];
-    for(let offset=0;offset<characters.length;offset+=3500){
-      chunks.push(characters.slice(offset,offset+3500).join(''));
-    }
-    for(let index=0;index<chunks.length;index++){
-      const text=chunks.length===1?chunks[index]:`Hotend handover ${session.reference} (part ${index+1}/${chunks.length})\n${chunks[index]}`;
-      sent=await sendWhatsAppMessage(staff,text);
-      if(!sent.ok)break;
-      await q(`INSERT INTO whatsapp_staff_bridges(session_id,outbound_message_id,staff_phone)
-        VALUES($1,$2,$3)`,[session.id,sent.id||null,staff]);
-    }
-  }
-
-  if(sent.ok){
-    if(templateName){
-      await q(`INSERT INTO whatsapp_staff_bridges(session_id,outbound_message_id,staff_phone)
-        VALUES($1,$2,$3)`,[session.id,sent.id||null,staff]);
-    }
-    await q(`UPDATE chat_sessions SET whatsapp_notified_at=NOW(),whatsapp_notify_error=NULL WHERE id=$1`,[session.id]);
-  }else{
-    const err=String(sent.error||sent.skipped||'WhatsApp escalation failed').slice(0,1200);
-    console.error('WhatsApp staff escalation failed',{sessionId:session.id,error:err});
-    await q(`UPDATE chat_sessions SET whatsapp_notify_error=$2 WHERE id=$1`,[
-      session.id,err
-    ]);
+  for(let i=0;i<chars.length;i+=1700){
+    const header=i===0?intro.join('\n').slice(0,480):'Hotend • '+session.reference+' (continued)';
+    sent=await record(await sendWhatsAppMessage(staff,header+'\n\n'+chars.slice(i,i+1700).join('')),'text');
+    if(!sent.ok||sent.viaTemplate)break;
   }
   return sent;
 }
 
-export async function sendStaffChatMessage(sessionId){
-  const settings=(await q(`SELECT whatsapp_staff_phone,whatsapp_phone FROM chat_settings WHERE id=1 LIMIT 1`)).rows[0]||{};
-  const staff=digits(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE);
-  if(!staff||!whatsappReady())return {ok:false,skipped:'staff_whatsapp_unavailable'};
+export const sendStaffEscalation=id=>handover(id);
+export const sendStaffChatMessage=id=>handover(id,'followup');
 
-  const session=(await q(`SELECT s.id,s.reference,c.first_name,c.email
-    FROM chat_sessions s
-    LEFT JOIN customers c ON c.id=s.customer_id
-    WHERE s.id=$1 LIMIT 1`,[Number(sessionId)])).rows[0];
-  if(!session)return {ok:false,skipped:'chat_not_found'};
-
-  const last=(await q(`SELECT message FROM chat_messages
-    WHERE session_id=$1 AND sender='CUSTOMER'
-    ORDER BY id DESC LIMIT 1`,[session.id])).rows[0];
-  if(!last?.message)return {ok:false,skipped:'no_customer_message'};
-
-  const firstName=String(session.first_name||'Customer').trim()||'Customer';
-  const text=[firstName,String(last.message).slice(0,2200)].join('\n');
-  const sent=await sendWhatsAppMessage(staff,text);
-
-  if(sent.ok){
-    await q(`INSERT INTO whatsapp_staff_bridges(session_id,outbound_message_id,staff_phone)
-      VALUES($1,$2,$3)`,[session.id,sent.id||null,staff]);
-  }else{
-    console.error('WhatsApp staff message forward failed',{sessionId:session.id,error:sent.error||sent.skipped||'unknown'});
+async function reconcile(messageId){
+  const latest=(await q(`SELECT b.session_id,b.alert_kind,e.status,e.error_code FROM whatsapp_staff_bridges b
+    JOIN whatsapp_delivery_events e ON e.message_id=b.outbound_message_id
+    WHERE b.outbound_message_id=$1 AND NOT EXISTS (
+      SELECT 1 FROM whatsapp_staff_bridges newer WHERE newer.session_id=b.session_id AND newer.id>b.id)
+    ORDER BY CASE e.status WHEN 'read' THEN 1 WHEN 'delivered' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END LIMIT 1`,[messageId])).rows[0];
+  if(!latest)return;
+  if(latest.status==='failed'){
+    if(latest.alert_kind==='text'&&latest.error_code==='131047'){
+      const claimed=await q(`UPDATE whatsapp_staff_bridges SET alert_kind='retried'
+        WHERE outbound_message_id=$1 AND alert_kind='text' AND EXISTS (
+          SELECT 1 FROM chat_settings WHERE id=1 AND COALESCE(whatsapp_template_name,'')<>'')
+        RETURNING session_id`,[messageId]);
+      if(claimed.rows.length){
+        const result=await handover(latest.session_id,'retry');
+        if(result.ok)return;
+      }
+    }
+    if(latest.alert_kind==='retried')return;
+    const reason=latest.error_code==='131047'?'131047 • WhatsApp window closed. Send CHATS from the staff phone or configure an approved template.':'WhatsApp delivery failed '+(latest.error_code||'');
+    await failed(latest.session_id,reason);
+  }else if(['delivered','read'].includes(latest.status)){
+    await q(`UPDATE chat_sessions SET whatsapp_notified_at=COALESCE(whatsapp_notified_at,NOW()),whatsapp_notify_error=NULL WHERE id=$1`,[latest.session_id]);
   }
-  return sent;
 }
 
-async function resolveWebsiteSessionForStaffMessage(m,staff){
-  // A quoted WhatsApp message ID always takes precedence. Never route a quoted
-  // reply elsewhere when its context cannot be verified.
-  if(m.contextId){
-    const matches=(await q(`SELECT DISTINCT b.session_id
-      FROM whatsapp_staff_bridges b
-      JOIN chat_sessions s ON s.id=b.session_id
-      WHERE b.outbound_message_id=$1 AND b.staff_phone=$2
-        AND s.closed_at IS NULL`,[m.contextId,staff])).rows;
-    return matches.length===1?matches[0].session_id:null;
-  }
-
-  // An unquoted reply must name exactly one conversation. No implicit
-  // "most recent chat" fallback: that risks leaking replies to a customer.
-  const refs=[...new Set((String(m.text||'').toUpperCase().match(/\bCHAT-[A-Z0-9]+\b/g)||[]))];
-  if(refs.length!==1)return null;
-  const matches=(await q(`SELECT s.id AS session_id FROM chat_sessions s
-    WHERE s.reference=$1 AND s.closed_at IS NULL
-      AND EXISTS (SELECT 1 FROM whatsapp_staff_bridges b
-        WHERE b.session_id=s.id AND b.staff_phone=$2)`,[refs[0],staff])).rows;
-  return matches.length===1?matches[0].session_id:null;
+export function validWhatsAppSignature(raw,signature){
+  const secret=process.env.WHATSAPP_APP_SECRET;
+  if(!secret)return true;
+  const expected=Buffer.from('sha256='+createHmac('sha256',secret).update(raw).digest('hex'));
+  const actual=Buffer.from(String(signature||''));
+  return expected.length===actual.length&&timingSafeEqual(expected,actual);
 }
 
 export async function processWhatsAppWebhook(rawBody){
@@ -220,6 +212,7 @@ export async function processWhatsAppWebhook(rawBody){
   let statusesSeen=0, statusesMatched=0, statusesFailed=0;
   for(const entry of body?.entry||[]){
     for(const change of entry?.changes||[]){
+      if(String(change?.value?.metadata?.phone_number_id||'')!==process.env.WHATSAPP_PHONE_NUMBER_ID)continue;
       for(const status of change?.value?.statuses||[]){
         const messageId=String(status?.id||'').trim();
         const state=String(status?.status||'').trim().toLowerCase();
@@ -237,14 +230,10 @@ export async function processWhatsAppWebhook(rawBody){
             error_code=EXCLUDED.error_code,error_message=EXCLUDED.error_message
           RETURNING session_id`,[messageId,state,statusAt,code,detail]);
         if(saved.rows[0]?.session_id)statusesMatched++;
-        if(state==='failed'){
-          statusesFailed++;
-          const failedSessionId=saved.rows[0]?.session_id||null;
-          console.error('WhatsApp delivery failed',{sessionId:failedSessionId,code,detail});
-          if(failedSessionId){
-            await q(`UPDATE chat_sessions SET whatsapp_notify_error=$2
-              WHERE id=$1`,[failedSessionId,(code?code+': ':'')+(detail||'WhatsApp delivery failed')]);
-          }
+        if(state==='failed')statusesFailed++;
+        if(saved.rows[0]?.session_id){
+          await reconcile(messageId);
+          if(/^\d{5,30}$/.test(entry.id||''))await q('UPDATE chat_settings SET whatsapp_business_id=$1 WHERE id=1 AND whatsapp_business_id IS NULL',[entry.id]);
         }
       }
     }
@@ -252,48 +241,26 @@ export async function processWhatsAppWebhook(rawBody){
   if(statusesSeen)console.log('WhatsApp delivery statuses',{seen:statusesSeen,matched:statusesMatched,failed:statusesFailed});
 
   const messages=inboundMessages(body);
-  const settings=(await q(`SELECT whatsapp_staff_phone,whatsapp_phone FROM chat_settings WHERE id=1 LIMIT 1`)).rows[0]||{};
+  if(!messages.length)return {ok:true,stored:0};
+  const settings=(await q('SELECT * FROM chat_settings WHERE id=1')).rows[0]||{};
   const staff=digits(settings.whatsapp_staff_phone||settings.whatsapp_phone||process.env.WHATSAPP_STAFF_PHONE);
-
-  let bridged=0, ignored=0, senderMismatch=0, unmapped=0;
+  const counts={bridged:0,unmapped:0,pending:0,command:0,duplicate:0,senderMismatch:0,stale:0};
   for(const m of messages){
-    if(!staff||m.from!==staff){
-      ignored++; senderMismatch++;
-      continue;
+    if(!settings.whatsapp_enabled||!staff||m.from!==staff){counts.senderMismatch++;continue;}
+    if(!settings.whatsapp_business_id&&/^\d{5,30}$/.test(m.businessId)){
+      await q('UPDATE chat_settings SET whatsapp_business_id=$1 WHERE id=1 AND whatsapp_business_id IS NULL',[m.businessId]);
     }
-
-    const sessionId=await resolveWebsiteSessionForStaffMessage(m,staff);
-    if(!sessionId){
-      ignored++; unmapped++;
-      continue;
-    }
-
-    if(/^(close|close chat|end chat)$/i.test(m.text.trim())){
-      await q(`INSERT INTO chat_messages(session_id,sender,message,created_at)
-        VALUES($1,'SYSTEM',$2,$3)`,[
-        sessionId,
-        'Human support has ended. Hotend AI is available if you need anything else.',
-        m.timestamp
-      ]);
-      await q(`UPDATE chat_sessions SET last_activity_at=NOW(),needs_human=FALSE,ai_draft=NULL,closed_at=NULL
-        WHERE id=$1`,[sessionId]);
-      await q(`UPDATE whatsapp_staff_bridges SET last_staff_reply_at=NOW()
-        WHERE session_id=$1 AND staff_phone=$2`,[sessionId,staff]);
-      bridged++;
-      continue;
-    }
-
-    await q(`INSERT INTO chat_messages(session_id,sender,message,created_at)
-      VALUES($1,'HOTEND',$2,$3)`,[sessionId,m.text,m.timestamp]);
-    await q(`UPDATE chat_sessions SET last_activity_at=NOW(),needs_human=TRUE,ai_draft=NULL,closed_at=NULL
-      WHERE id=$1`,[sessionId]);
-    await q(`UPDATE whatsapp_staff_bridges SET last_staff_reply_at=NOW()
-      WHERE session_id=$1 AND staff_phone=$2`,[sessionId,staff]);
-    bridged++;
+    const outcome=await routeStaff(m,{
+      tell:async text=>{
+        const sent=await sendWhatsAppMessage(staff,text);
+        if(!sent.ok)console.error('WhatsApp operator notice failed');
+      },
+      show:id=>handover(id,'view'),
+      buttons:(body,buttons)=>graphSend({messaging_product:'whatsapp',to:staff,type:'interactive',
+        interactive:{type:'button',body:{text:body},action:{buttons}}})
+    });
+    counts[outcome]++;
   }
-
-  const newest=messages.length?messages[messages.length-1]:null;
-  const receivedToStoredMs=newest?.timestamp?Math.max(0,Date.now()-new Date(newest.timestamp).getTime()):null;
-  console.log('WhatsApp webhook',{messages:messages.length,bridged,ignored,senderMismatch,unmapped,received_to_stored_ms:receivedToStoredMs});
-  return {ok:true,stored:bridged,bridged,ignored,senderMismatch,unmapped};
+  console.log('WhatsApp webhook',{messages:messages.length,...counts});
+  return {ok:true,stored:counts.bridged,...counts};
 }

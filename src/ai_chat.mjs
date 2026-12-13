@@ -21,9 +21,10 @@ export async function updateChatSettings(data){
   return (await q(`UPDATE chat_settings SET
     ai_mode=$1,ai_model=$2,ai_max_output_tokens=$3,whatsapp_enabled=$4,
     whatsapp_staff_phone=$5,whatsapp_template_name=$6,whatsapp_template_language=$7,
-    human_handoff_text=$8,updated_at=NOW()
+    human_handoff_text=$8,whatsapp_backup_email=$9,updated_at=NOW(),
+    whatsapp_template_status=CASE WHEN whatsapp_template_name IS DISTINCT FROM $6 THEN NULL ELSE whatsapp_template_status END
     WHERE id=1 RETURNING *`,[
-      aiMode,model,maxTokens,whatsappEnabled,whatsappStaffPhone,whatsappTemplateName,whatsappTemplateLanguage,humanText
+      aiMode,model,maxTokens,whatsappEnabled,whatsappStaffPhone,whatsappTemplateName,whatsappTemplateLanguage,humanText,data.whatsapp_backup_email==='on'
     ])).rows[0];
 }
 

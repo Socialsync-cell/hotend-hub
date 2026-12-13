@@ -500,3 +500,24 @@ ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS content_format TEXT NOT
 ALTER TABLE marketing_campaigns ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS campaign_media (id TEXT PRIMARY KEY, mime_type TEXT NOT NULL, image_data BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+
+-- Keep staff replies separate from delivery receipts. Expired drafts are never routable.
+ALTER TABLE chat_settings
+  ADD COLUMN IF NOT EXISTS whatsapp_business_id TEXT,
+  ADD COLUMN IF NOT EXISTS whatsapp_template_status TEXT,
+  ADD COLUMN IF NOT EXISTS whatsapp_backup_email BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE whatsapp_staff_bridges
+  ADD COLUMN IF NOT EXISTS alert_kind TEXT NOT NULL DEFAULT 'text';
+
+CREATE TABLE IF NOT EXISTS whatsapp_staff_inbox (
+  message_id TEXT PRIMARY KEY,
+  staff_phone TEXT NOT NULL,
+  received_at TIMESTAMPTZ NOT NULL,
+  token TEXT UNIQUE,
+  draft TEXT,
+  choices BIGINT[],
+  processed_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS whatsapp_staff_inbox_time ON whatsapp_staff_inbox(staff_phone,received_at DESC);
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS whatsapp_backup_at TIMESTAMPTZ;
