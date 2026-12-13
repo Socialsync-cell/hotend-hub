@@ -8,6 +8,7 @@ export function parseShopifyShipment(order,tracking){
   const matches=(order?.fulfillments||[]).filter(f=>(f.trackingInfo||[]).some(t=>norm(t.number)===ref)&&f.status!=='CANCELLED'&&f.displayStatus!=='CANCELED');
   if(matches.length!==1)return null;
   const f=matches[0];
+  const info=f.trackingInfo.find(t=>norm(t.number)===ref);
   const events=(f.events?.nodes||[]).flatMap(e=>{
     const status=statusMap[e.status];
     const date=Date.parse(e.happenedAt);
@@ -17,7 +18,7 @@ export function parseShopifyShipment(order,tracking){
   const status=statusMap[f.displayStatus]||events[0]?.status;
   if(!status)return null;
   const current=events.find(e=>e.status===status);
-  return {status,events,last_event_at:current?.event_time||null,delivered_at:status==='Delivered'?current?.event_time||null:null,estimated_delivery:events.find(e=>e.estimated_delivery)?.estimated_delivery||null};
+  return {carrier:info.company||null,tracking_number:info.number,tracking_url:info.url||null,status,events,last_event_at:current?.event_time||null,delivered_at:status==='Delivered'?current?.event_time||null:null,estimated_delivery:events.find(e=>e.estimated_delivery)?.estimated_delivery||null};
 }
 export async function liveShopifyShipment(orderId,tracking){
   if(!/^gid:\/\/shopify\/Order\/\d+$/.test(String(orderId||''))||!norm(tracking))return null;
@@ -28,13 +29,13 @@ export async function liveShopifyShipment(orderId,tracking){
   if(pending.size>=10)return null;
   const job=(async()=>{
     try{
-      const data=await gql('query TrackingFallback($id:ID!){order(id:$id){id fulfillments(first:50){status displayStatus trackingInfo(first:50){number} events(first:50,reverse:true){nodes{status happenedAt city province country estimatedDeliveryAt}}}}}',{id:orderId});
+      const data=await gql('query TrackingPrimary($id:ID!){order(id:$id){id fulfillments(first:50){status displayStatus trackingInfo(first:50){company number url} events(first:50,reverse:true){nodes{status happenedAt city province country estimatedDeliveryAt}}}}}',{id:orderId});
       const value=data?.order?.id===orderId?parseShopifyShipment(data.order,tracking):null;
       if(cache.size>=500)cache.delete(cache.keys().next().value);
       cache.set(key,{at:Date.now(),value});
-      console.log('Shopify tracking fallback:',value?'matched':'no confirmed shipment status');
+      console.log('Shopify tracking primary:',value?'matched':'no confirmed shipment status');
       return value;
-    }catch(e){console.warn('Shopify tracking fallback failed:',e.name||'Error');return null;}
+    }catch(e){console.warn('Shopify tracking primary failed:',e.name||'Error');return null;}
   })();
   pending.set(key,job);
   try{return await job;}finally{pending.delete(key);}
