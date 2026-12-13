@@ -1,5 +1,5 @@
 function hotendHubClient(){
-  const CLIENT_VERSION='20261004-chat12';
+  const CLIENT_VERSION='20261213-order-delivery1';
   const existingVersion=String(window.__HOTEND_HUB_VERSION__||'');
   if(window.__HOTEND_HUB__&&existingVersion===CLIENT_VERSION)return;
   if(window.__HOTEND_HUB__&&existingVersion!==CLIENT_VERSION){
@@ -581,63 +581,50 @@ function hotendHubClient(){
   function trackingDeliveredDatePatch(){
     if(location.pathname!='/pages/track-order')return;
     const form=document.getElementById('HotendTrackForm');
-    if(!form||form.dataset.hhDeliveredPatch==='1')return;
+    const meta=document.getElementById('HotendOrderMeta');
+    const details=document.getElementById('HotendOrderDetails');
+    if(!form||!meta||!details||form.dataset.hhDeliveredPatch==='1')return;
     form.dataset.hhDeliveredPatch='1';
-
+    let generation=0, controller=null, observer=null;
     form.addEventListener('submit',async()=>{
-      await new Promise(r=>setTimeout(r,60));
+      const run=++generation;
+      controller?.abort();
+      observer?.disconnect();
+      controller=new AbortController();
+      meta.querySelectorAll('[data-hh-delivery]').forEach(el=>el.remove());
       const fd=new FormData(form);
       const order=String(fd.get('order')||'').trim();
       const email=String(fd.get('email')||'').trim();
       const phone=String(fd.get('phone')||'').trim();
-      if(!order)return;
-
+      if(!order||(!email&&!phone))return;
       const params=new URLSearchParams({order});
-      if(email)params.set('email',email);
-      else if(phone)params.set('phone',phone);
-      else return;
-
+      if(email)params.set('email',email);else params.set('phone',phone);
       try{
-        const res=await fetch('/apps/hotend-hub/tracking?'+params.toString(),{cache:'no-store'});
+        const res=await fetch('/apps/hotend-hub/tracking?'+params.toString(),{cache:'no-store',signal:controller.signal});
         const data=await res.json();
-        if(!data.ok)return;
-        const meta=document.getElementById('HotendOrderMeta');
-        const tiles=meta?[...meta.children]:[];
-        if(tiles.length<4)return;
-        const orderDate=tiles[0];
-        const total=tiles[1];
-        const payment=tiles[2];
-        const delivered=tiles[3];
-
-        const when=data.order?.delivered_at||data.order?.fulfilled_at||null;
-
-        if(orderDate){
-          const l=orderDate.querySelector('span');
-          const v=orderDate.querySelector('strong');
-          if(l)l.textContent='Order date';
-          if(v)v.textContent=data.order?.created_at?new Date(data.order.created_at).toLocaleDateString():'—';
-        }
-
-        if(total){
-          const l=total.querySelector('span');
-          if(l)l.textContent='Total';
-        }
-
-        if(payment){
-          const l=payment.querySelector('span');
-          const v=payment.querySelector('strong');
-          if(l)l.textContent='Delivered date';
-          if(v)v.textContent=when?new Date(when).toLocaleDateString():'—';
-        }
-
-        if(delivered){
-          const l=delivered.querySelector('span');
-          const v=delivered.querySelector('strong');
-          if(l)l.textContent='Payment';
-          if(v)v.textContent=(data.order?.financial_status||'—').toString().replace(/_/g,' ').toLowerCase().replace(/\b\w/g,m=>m.toUpperCase());
+        if(run!==generation||!res.ok||!data.ok||!data.order)return;
+        const expected=String(data.order.order_name||'').replace(/^#/,'');
+        if(!expected||expected!==order.replace(/^#/,''))return;
+        const render=()=>{
+          if(run!==generation||details.hidden||String(document.getElementById('HotendOrderName')?.textContent||'').replace(/^#/,'')!==expected||meta.children.length<4)return false;
+          meta.querySelectorAll('[data-hh-delivery]').forEach(el=>el.remove());
+          for(const [label,value] of [['Customer name',data.order.customer_name],['Delivery address',data.order.delivery_address]]){
+            const tile=document.createElement('div');tile.dataset.hhDelivery='1';tile.style.gridColumn='1 / -1';
+            const heading=document.createElement('span');heading.textContent=label;
+            const body=document.createElement('strong');body.textContent=value||'Not available';body.style.whiteSpace='pre-line';body.style.overflowWrap='anywhere';
+            tile.append(heading,body);meta.append(tile);
+          }
+          return true;
+        };
+        if(!render()){
+          observer=new MutationObserver(()=>{if(render())observer?.disconnect();});
+          observer.observe(details,{attributes:true,attributeFilter:['hidden']});
+          observer.observe(meta,{childList:true});
+          const currentObserver=observer;
+          setTimeout(()=>currentObserver.disconnect(),10000);
         }
       }catch(e){}
-    });
+    },true);
   }
 
   const start=()=>{productReviews();chat();popup();storefrontCartTracker();trackingDeliveredDatePatch();};
