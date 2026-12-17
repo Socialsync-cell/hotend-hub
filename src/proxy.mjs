@@ -277,6 +277,8 @@ export async function proxyChat(req,url,readBody){
   const message=String(data.message||'').trim();
   const existingReference=String(data.reference||'').trim();
   const startOnly=!!data.start_only;
+  const chatOptIn=startOnly&&data.marketing_opt_in===true;
+  let newChatSubscriber=false;
   const closeChat=!!data.close_chat;
   if(closeChat){
     const result=await closeChatNowByReference(existingReference);
@@ -289,17 +291,19 @@ export async function proxyChat(req,url,readBody){
     const existing=(await q(`SELECT id,marketing_status FROM customers WHERE email=$1 LIMIT 1`,[email])).rows[0];
     if(existing){
       customerId=existing.id;
+      newChatSubscriber=chatOptIn&&existing.marketing_status==='NOT_SUBSCRIBED';
       await q(`UPDATE customers SET first_name=COALESCE(NULLIF($2,''),first_name),
         marketing_status=CASE WHEN $3 THEN 'SUBSCRIBED' ELSE marketing_status END,updated_at=NOW()
-        WHERE id=$1`,[customerId,name,!!data.marketing_opt_in]);
+        WHERE id=$1`,[customerId,name,chatOptIn]);
     }else{
       const up=await q(`INSERT INTO customers(email,first_name,marketing_status,updated_at)
-        VALUES($1,$2,$3,NOW()) RETURNING id`,[email,name||null,data.marketing_opt_in?'SUBSCRIBED':'NOT_SUBSCRIBED']);
+        VALUES($1,$2,$3,NOW()) RETURNING id`,[email,name||null,chatOptIn?'SUBSCRIBED':'NOT_SUBSCRIBED']);
       customerId=up.rows[0].id;
+      newChatSubscriber=chatOptIn;
     }
   }
 
-  if(email&&data.marketing_opt_in){
+  if(email&&chatOptIn&&newChatSubscriber){
     try{
       const shopifyCustomer=await subscribeMarketingCustomer({email,firstName:name});
       if(customerId&&shopifyCustomer?.id){
@@ -310,7 +314,7 @@ export async function proxyChat(req,url,readBody){
     }
   }
 
-  if(email&&data.marketing_opt_in&&customerId){
+  if(email&&chatOptIn&&newChatSubscriber&&customerId){
     setImmediate(()=>sendWelcomeStoryIfEnabled(customerId));
   }
 
@@ -393,7 +397,7 @@ export async function proxySubscribe(req,url,readBody){
   const email=String(data.email||'').trim().toLowerCase();
   const firstName=String(data.first_name||'').trim();
   const lastName=String(data.last_name||'').trim();
-  const marketingOptIn=data.marketing_opt_in!==false;
+  const marketingOptIn=data.marketing_opt_in===true;
   const popupId=Number(data.popup_id||0);
 
   if(!email||!email.includes('@'))return {status:400,body:{ok:false,message:'Please enter a valid email address.'}};
@@ -417,6 +421,8 @@ export async function proxySubscribe(req,url,readBody){
     return {status:200,body:{ok:true,subscribed:false,message:'No marketing subscription was added.'}};
   }
 
+  const prior=(await q(`SELECT marketing_status FROM customers WHERE LOWER(BTRIM(email))=$1 ORDER BY CASE WHEN marketing_status IN ('SUBSCRIBED','UNSUBSCRIBED') THEN 0 ELSE 1 END LIMIT 1`,[email])).rows[0];
+  const firstSubscription=!prior||prior.marketing_status==='NOT_SUBSCRIBED';
   const shopify=await subscribeMarketingCustomer({email,firstName,lastName});
   const shopifyId=shopify?.id||null;
   const up=(await q(`INSERT INTO customers(shopify_customer_id,email,first_name,last_name,marketing_status,marketing_opt_in_level,updated_at)
@@ -430,11 +436,11 @@ export async function proxySubscribe(req,url,readBody){
       updated_at=NOW()
     RETURNING id`,[shopifyId,email,firstName||null,lastName||null])).rows[0];
 
-  setImmediate(()=>sendWelcomeStoryIfEnabled(up.id));
+  if(firstSubscription)setImmediate(()=>sendWelcomeStoryIfEnabled(up.id));
 
   const discountCode=effectiveDiscountCode;
-  let emailResult={ok:false,skipped:'no_discount_code'};
-  if(discountCode){
+  let emailResult={ok:false,skipped:firstSubscription?'no_discount_code':'already_subscribed'};
+  if(firstSubscription&&discountCode){
     emailResult=await sendSignupDiscountEmail({
       customerId:up.id,
       to:email,
@@ -444,7 +450,7 @@ export async function proxySubscribe(req,url,readBody){
     });
   }
 
-  setImmediate(async()=>{
+  if(firstSubscription&&emailResult.skipped!=='already_sent')setImmediate(async()=>{
     try{
       const ownerNotice=await sendSignupOwnerNotification({
         customerId:up.id,
@@ -459,16 +465,16 @@ export async function proxySubscribe(req,url,readBody){
     }
   });
 
-  const codeAlreadySent=emailResult.skipped==='already_sent';
+  const codeAlreadySent=['already_sent','already_subscribed'].includes(emailResult.skipped);
 
   return {status:200,body:{
     ok:true,
     subscribed:true,
-    discount_code:codeAlreadySent?null:(discountCode||null),
+    discount_code:codeAlreadySent||!emailResult.ok?null:(discountCode||null),
     discount_email_sent:!!emailResult.ok&&!codeAlreadySent,
     discount_already_sent:codeAlreadySent,
     message:codeAlreadySent
-      ? 'You’re already on the Hotend list 😊 We sent your welcome discount to this email before, so there’s nothing else you need to do. Keep an eye on your inbox for future Hotend offers and new releases.'
+      ? 'You’re already on the Hotend list. Welcome offers are only available to first-time subscribers. Keep an eye on your inbox for future Hotend offers and new releases.'
       : (discountCode
           ? (emailResult.ok?'Thanks for subscribing. Your discount code has been emailed to you.':'Thanks for subscribing.')
           : 'Thanks for subscribing to Hotend.')
