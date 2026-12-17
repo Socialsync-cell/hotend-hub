@@ -1,4 +1,4 @@
-import {q} from './db.mjs';
+import {q,claimSignupDelivery} from './db.mjs';
 import {renderAutomationEmail} from './automations.mjs';
 
 function esc(v){
@@ -100,12 +100,19 @@ export async function sendEmail({customerId=null,campaignId=null,emailType,to,su
   const recipient=String(to||'').trim().toLowerCase();
   if(!recipient)throw new Error('EMAIL_RECIPIENT_MISSING');
 
+  let deliveryId;
+  if(['WELCOME_STORY','SIGNUP_DISCOUNT'].includes(emailType)){
+    const claim=await claimSignupDelivery({customerId,campaignId,emailType,recipient,subject,metadata});
+    if(claim.already)return {ok:true,skipped:'already_sent',deliveryId:claim.already};
+    deliveryId=claim.id;
+  }else{
   const inserted=await q(`INSERT INTO email_deliveries(customer_id,campaign_id,email_type,recipient,subject,status,metadata)
     VALUES($1,$2,$3,$4,$5,'QUEUED',$6::jsonb)
     RETURNING id`,[
       customerId,campaignId,emailType,recipient,subject,JSON.stringify(metadata||{})
     ]);
-  const deliveryId=inserted.rows[0].id;
+  deliveryId=inserted.rows[0].id;
+  }
 
   try{
     const apiKey=required('RESEND_API_KEY');
@@ -157,8 +164,8 @@ export async function sendWelcomeStory(customerId){
   if(customer.marketing_status!=='SUBSCRIBED')return {ok:false,skipped:'not_subscribed'};
 
   const already=(await q(`SELECT id,status FROM email_deliveries
-    WHERE customer_id=$1 AND email_type='WELCOME_STORY' AND status IN ('QUEUED','SENT')
-    LIMIT 1`,[customer.id])).rows[0];
+    WHERE LOWER(BTRIM(recipient))=$1 AND email_type='WELCOME_STORY' AND (status IN ('QUEUED','SENT') OR provider_message_id IS NOT NULL)
+    LIMIT 1`,[String(customer.email).trim().toLowerCase()])).rows[0];
   if(already)return {ok:true,skipped:'already_sent'};
 
   const name=esc(customer.first_name||'there');
@@ -207,7 +214,7 @@ export async function sendSignupDiscountEmail({customerId=null,to,firstName='',d
 
   const recipient=String(to||'').trim().toLowerCase();
   const already=(await q(`SELECT id,status FROM email_deliveries
-    WHERE LOWER(recipient)=LOWER($1)
+    WHERE LOWER(BTRIM(recipient))=$1
       AND email_type='SIGNUP_DISCOUNT'
       AND status IN ('QUEUED','SENT')
     ORDER BY id DESC
