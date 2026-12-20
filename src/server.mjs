@@ -16,7 +16,7 @@ import {getChatSettings,updateChatSettings,chatIntegrationStatus,generateAiReply
 import {pruneStaffInbox} from './wa_replies.mjs';
 import {manageTemplate,alertName,alertText} from './wa_template.mjs';
 import {verifyWhatsAppWebhook,processWhatsAppWebhook,validWhatsAppSignature} from './whatsapp.mjs';
-import {listShipments,getShipment,findPublicShipment,trackingStats} from './tracking.mjs';
+import {listShipments,getShipment,trackingStats} from './tracking.mjs';
 import {processNzPostWebhook} from './carriers.mjs';
 import {listCustomers,getCustomerProfile,customerStats} from './customers.mjs';
 import {listReviews,setReviewApproved,reviewStats} from './review_admin.mjs';
@@ -669,13 +669,14 @@ http.createServer(async(req,res)=>{
     return send(res,200,await (await import('./ui.mjs')).trackingAdminPage({shipments,selected,stats,carrierConfig,message:url.searchParams.get('message')||''}),'text/html');
   }
 
-  if(req.method==='GET'&&url.pathname==='/track'){
-    const order=String(url.searchParams.get('order')||'');
-    const email=String(url.searchParams.get('email')||'');
-    const phone=String(url.searchParams.get('phone')||'');
-    const searched=!!(order&&(email||phone));
-    const shipment=searched?await findPublicShipment({order,email,phone}):null;
-    return send(res,200,await (await import('./ui.mjs')).publicTrackingPage({shipment,searched,order,email,phone}),'text/html');
+  if((req.method==='GET'||req.method==='HEAD') && (url.pathname==='/track'||url.pathname==='/track/')){
+    // Never forward contact details from legacy tracking links to the storefront URL.
+    res.writeHead(302,{
+      Location:'https://hotend.co.nz/pages/track-order',
+      'Cache-Control':'no-store',
+      'Referrer-Policy':'no-referrer'
+    });
+    return res.end();
   }
 
   if(url.pathname==='/chat-settings'||url.pathname.startsWith('/chat-settings/')){
