@@ -268,7 +268,11 @@ http.createServer(async(req,res)=>{
   if(url.pathname==='/proxy'||url.pathname.startsWith('/proxy/')){
     if(!verifyShopifyProxy(url))return send(res,401,{ok:false,message:'Invalid Shopify proxy signature'});
     let result;
-    if(url.pathname==='/proxy'||url.pathname==='/proxy/config')result=await proxyConfig();
+    if(url.pathname==='/proxy'||url.pathname==='/proxy/config'){
+      result=await proxyConfig();
+      // Share only a boolean, never a customer identifier.
+      result.body.signedIn=Boolean(url.searchParams.get('logged_in_customer_id'));
+    }
     else if(url.pathname==='/proxy/reviews')result=await proxyReviews(url);
     else if(url.pathname==='/proxy/review-submit')result=await proxySubmitReview(req,url,readBody);
     else if(url.pathname==='/proxy/tracking'){

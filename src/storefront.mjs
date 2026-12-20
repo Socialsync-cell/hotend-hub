@@ -1,5 +1,5 @@
 function hotendHubClient(){
-  const CLIENT_VERSION='20261213-order-delivery1';
+  const CLIENT_VERSION='20261220-proxy-account1';
   const existingVersion=String(window.__HOTEND_HUB_VERSION__||'');
   if(window.__HOTEND_HUB__&&existingVersion===CLIENT_VERSION)return;
   if(window.__HOTEND_HUB__&&existingVersion!==CLIENT_VERSION){
@@ -390,18 +390,9 @@ function hotendHubClient(){
 
   async function popup(){
     try{
-      const signedIn=await (async()=>{
-        try{
-          const r=await fetch('/account',{credentials:'same-origin',redirect:'follow',cache:'no-store'});
-          const u=new URL(r.url,location.origin);
-          return r.ok&&!/\/account\/(login|register)/.test(u.pathname);
-        }catch(e){
-          return false;
-        }
-      })();
-      if(signedIn)return;
-
+      // The signed Shopify app proxy already knows whether the visitor is signed in.
       const data=await fetch(proxy+'/config',{cache:'no-store'}).then(r=>r.json());
+      if(data?.signedIn)return;
       const p=(data?.popups||[]).find(x=>String(x.popup_type||'').toUpperCase()==='NEWSLETTER')||data?.popups?.[0];
       if(!p)return;
 
