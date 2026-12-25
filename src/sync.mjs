@@ -1,5 +1,5 @@
 import {q} from './db.mjs';
-import {customerPages,orderPages,abandonedCheckoutPages,gql} from './shopify.mjs';
+import {customerPages,orderPages,gql} from './shopify.mjs';
 
 function num(v){const n=Number(v);return Number.isFinite(n)?n:0;}
 
@@ -254,29 +254,10 @@ export async function backfillEmailProductImages(){
     }
   }
 
-  let abandonedUpdated=0;
-  for await(const checkouts of abandonedCheckoutPages()){
-    for(const a of checkouts){
-      const items=(a.lineItems?.nodes||[]).map(x=>({
-        id:x.id,
-        title:x.title||'Product',
-        variantTitle:x.variantTitle||null,
-        sku:x.sku||null,
-        quantity:Number(x.quantity||1),
-        productId:x.product?.id||null,
-        variantId:x.variant?.id||null,
-        imageUrl:x.variant?.image?.url||x.product?.featuredImage?.url||null,
-        unitPrice:Number(x.originalUnitPriceSet?.shopMoney?.amount||0),
-        currency:x.originalUnitPriceSet?.shopMoney?.currencyCode||null
-      }));
-      if(!items.some(x=>x.imageUrl))continue;
-      const result=await q(`UPDATE abandoned_checkouts
-        SET line_items=$2::jsonb,last_synced_at=NOW()
-        WHERE shopify_checkout_id=$1`,[a.id,JSON.stringify(items)]);
-      abandonedUpdated+=Number(result.rowCount||0);
-    }
-  }
-
+  // Refresh the dashboard snapshot in the same pass as the image backfill.
+  // Startup never schedules or sends checkout reminders.
+  const {syncAbandonedCheckouts}=await import('./abandoned.mjs');
+  const {checkouts:abandonedUpdated}=await syncAbandonedCheckouts({schedule:false});
   return {orderItemsUpdated,abandonedUpdated};
 }
 

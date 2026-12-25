@@ -1,5 +1,5 @@
 function hotendHubClient(){
-  const CLIENT_VERSION='20261220-proxy-account1';
+  const CLIENT_VERSION='20261225-shopping1';
   const existingVersion=String(window.__HOTEND_HUB_VERSION__||'');
   if(window.__HOTEND_HUB__&&existingVersion===CLIENT_VERSION)return;
   if(window.__HOTEND_HUB__&&existingVersion!==CLIENT_VERSION){
@@ -314,7 +314,7 @@ function hotendHubClient(){
         if(note)note.style.display='none';
         sessionStorage.setItem(nameKey,name);
         sessionStorage.setItem(emailKey,email);
-        localStorage.setItem('hh_known_email',email);
+        document.dispatchEvent(new CustomEvent('hh:signup',{detail:data.shoppingRef}));
         sessionStorage.setItem('hh_chat_marketing_opt_in',opt?'1':'0');
         showConversation();
         showThread(data.messages||[],{force:true});
@@ -392,7 +392,7 @@ function hotendHubClient(){
     try{
       // The signed Shopify app proxy already knows whether the visitor is signed in.
       const data=await fetch(proxy+'/config',{cache:'no-store'}).then(r=>r.json());
-      if(data?.signedIn)return;
+      if(data?.signedIn){localStorage.removeItem('hh_shopping_ref');return;}
       const p=(data?.popups||[]).find(x=>String(x.popup_type||'').toUpperCase()==='NEWSLETTER')||data?.popups?.[0];
       if(!p)return;
 
@@ -482,7 +482,7 @@ function hotendHubClient(){
           }).then(r=>r.json());
           result.textContent=response.message||'Thanks!';
           if(response.subscribed){
-            localStorage.setItem('hh_known_email',email);
+            document.dispatchEvent(new CustomEvent('hh:signup',{detail:response.shoppingRef}));
             sessionStorage.setItem('hh_popup_closed_'+p.id,'1');
             if(response.discount_code&&!response.discount_email_sent){
               result.textContent+='\nCode: '+response.discount_code;
@@ -505,68 +505,130 @@ function hotendHubClient(){
   }
 
   function storefrontCartTracker(){
-    const visitorKey='hh_cart_visitor_id';
-    let visitorId=localStorage.getItem(visitorKey)||'';
-    if(!visitorId){
-      visitorId='HHC-'+Date.now().toString(36).toUpperCase()+'-'+Math.random().toString(36).slice(2,9).toUpperCase();
-      localStorage.setItem(visitorKey,visitorId);
+    const refKey='hh_shopping_ref';
+    const allowed=()=>{
+      const privacy=window.Shopify?.customerPrivacy;
+      return privacy?.analyticsProcessingAllowed?.()===true && privacy?.marketingAllowed?.()===true;
+    };
+    let last='',busy=false,again=false,viewed='',snapshot;
+    const reference=()=>localStorage.getItem(refKey)||'';
+    const send=(path,data)=>fetch(proxy+'/'+path,{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data),keepalive:true
+    });
+    async function product(onSignup){
+      const handle=location.pathname.match(/\/products\/([\w-]+)\/?$/)?.[1];
+      if(!handle||!allowed())return;
+      const shoppingRef=reference();
+      const key=handle+':'+shoppingRef;
+      if(viewed===key)return;
+      viewed=key;
+      try{
+        const response=await fetch('/products/'+encodeURIComponent(handle)+'.js');
+        if(!response.ok)throw Error();
+        const p=await response.json();
+        if(!allowed()||reference()!==shoppingRef)return;
+        const img=p.featured_image;
+        const image=String(img?.url||img?.src||img||'');
+        await send('behavior',{shoppingRef,onSignup,product_handle:handle,product_id:String(p.id||''),
+          product_title:p.title,image_url:image?new URL(image,location.origin).href:''});
+      }catch{viewed='';}
     }
-
-    let lastSignature='';
-    let busy=false;
-
-    const knownEmail=()=>String(localStorage.getItem('hh_known_email')||sessionStorage.getItem('hh_chat_email')||'').trim().toLowerCase();
-
-    const sync=async()=>{
-      if(busy)return;
+    async function sync(){
+      if(!allowed())return;
+      if(busy){again=true;return;}
       busy=true;
       try{
-        const cart=await fetch('/cart.js',{credentials:'same-origin',cache:'no-store'}).then(r=>r.json());
-        const items=(cart.items||[]).map(x=>({
-          id:x.id||null,
-          title:x.product_title||x.title||'Product',
-          variantTitle:x.variant_title||null,
-          sku:x.sku||null,
-          quantity:Number(x.quantity||1),
-          productId:x.product_id||null,
-          variantId:x.variant_id||null,
-          imageUrl:x.image||x.featured_image?.url||null,
-          unitPrice:Number(x.final_price||x.price||0)/100,
+        const response=await fetch('/cart.js',{credentials:'same-origin',cache:'no-store'});
+        if(!response.ok)return;
+        const cart=await response.json();
+        if(!Array.isArray(cart.items))return;
+        const token=String(cart.token||'').split('?')[0];
+        // Compare with signed checkout/order events without sending a cart secret.
+        const digest=token?await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token)):null;
+        const cartHash=digest?Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join(''):'';
+        if(!allowed())return;
+        const previous=localStorage.getItem('hh_cart_hash');
+        let visitor=localStorage.getItem('hh_cart_visitor_id');
+        if(!visitor||(previous&&cartHash&&previous!==cartHash&&cart.item_count>0)){
+          visitor='HHC-'+crypto.randomUUID();
+          localStorage.setItem('hh_cart_visitor_id',visitor);
+        }
+        if(cartHash&&cart.item_count>0)localStorage.setItem('hh_cart_hash',cartHash);
+        const items=cart.items.map(x=>({
+          id:x.id||null,title:x.product_title||x.title||'Product',variantTitle:x.variant_title||null,
+          sku:x.sku||null,quantity:Number(x.quantity||1),productId:x.product_id||null,variantId:x.variant_id||null,
+          imageUrl:x.image||x.featured_image?.url||null,unitPrice:Number(x.final_price??x.price??0)/100,
           currency:cart.currency||'NZD'
         }));
-
-        const payload={
-          visitor_id:visitorId,
-          email:knownEmail()||null,
-          currency:cart.currency||'NZD',
-          total_price:Number(cart.total_price||0)/100,
-          item_count:Number(cart.item_count||0),
-          line_items:items,
-          cart_url:location.origin+'/cart'
-        };
-        const signature=JSON.stringify([payload.email,payload.total_price,payload.item_count,items.map(x=>[x.variantId,x.quantity])]);
-        if(signature===lastSignature)return;
-
-        await fetch(proxy+'/cart-track',{
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify(payload),
-          keepalive:true
-        });
-        lastSignature=signature;
-      }catch(e){}
-      finally{busy=false;}
-    };
-
-    sync();
-    setInterval(sync,30000);
-    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')sync();});
-    window.addEventListener('pageshow',sync);
+        const payload={visitor_id:visitor,cartHash,shoppingRef:reference(),currency:cart.currency||'NZD',
+          total_price:Number(cart.total_price||0)/100,item_count:Number(cart.item_count||0),
+          line_items:items,cart_url:location.origin+'/cart'};
+        snapshot=payload;
+        const signature=JSON.stringify(payload);
+        if(signature===last)return;
+        const result=await send('cart-track',payload);
+        if(result.ok)last=signature;
+      }catch{}finally{
+        busy=false;
+        if(again){again=false;sync();}
+      }
+    }
+    function begin(onSignup=false){
+      if(!allowed())return;
+      sync();
+      product(onSignup).catch(()=>{});
+    }
+    document.addEventListener('hh:signup',e=>{
+      try{
+        if(e.detail&&allowed())localStorage.setItem(refKey,e.detail);
+        else localStorage.removeItem(refKey);
+        begin(true);
+      }catch{}
+    });
+    document.addEventListener('visitorConsentCollected',()=>{
+      if(!allowed()){
+        snapshot=null;
+        viewed=last='';
+        try{localStorage.removeItem(refKey);}catch{}
+      }else begin();
+    });
+    let tries=0;
+    function loadPrivacy(){
+      if(window.Shopify?.customerPrivacy)return begin();
+      if(window.Shopify?.loadFeatures){
+        window.Shopify.loadFeatures([{name:'consent-tracking-api',version:'0.1'}],err=>{if(!err)begin();});
+      }else if(++tries<12)setTimeout(loadPrivacy,500);
+    }
+    loadPrivacy();
+    setInterval(()=>{if(!document.hidden)sync();},30000);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)sync();});
+    window.addEventListener('pageshow',()=>begin());
+    // The Hotend drawer uses Ajax for quick add and quantity changes.
+    // Observe successful resource loads without replacing the store's fetch.
+    if(window.PerformanceObserver){
+      try{
+        new PerformanceObserver(list=>{
+          if(list.getEntries().some(e=>/\/cart\/(add|change|clear|update)(\.js)?(\?|$)/.test(e.name)))sync();
+        }).observe({entryTypes:['resource']});
+      }catch{}
+    }
+    let clicked=0;
+    function checkout(){
+      if(!allowed()||!snapshot?.item_count||Date.now()-clicked<1000)return;
+      clicked=Date.now();
+      send('cart-track',{checkoutClick:true,visitor_id:snapshot.visitor_id,cartHash:snapshot.cartHash}).catch(()=>{});
+    }
+    document.addEventListener('submit',e=>{
+      if(e.submitter?.name==='checkout'||/\/checkouts?(?:[/?]|$)/.test(e.target.action||''))checkout();
+    },true);
     document.addEventListener('click',e=>{
-      if(e.target?.closest?.('button[name="add"],form[action*="/cart/add"],button[data-add-to-cart],.product-form__submit')){
+      if(e.target?.closest?.('[name="checkout"],a[href^="/checkout"],#checkout,[data-checkout]'))checkout();
+      else if(e.target?.closest?.('button[name="add"],form[action*="/cart/add"],button[data-add-to-cart],.product-form__submit,cart-remove-button,.quantity__button')){
         setTimeout(sync,900);
       }
     },true);
+    for(const name of ['cart:updated','cart:change','cart:refresh'])document.addEventListener(name,sync);
   }
 
   function trackingDeliveredDatePatch(){

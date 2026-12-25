@@ -521,3 +521,77 @@ CREATE TABLE IF NOT EXISTS whatsapp_staff_inbox (
 );
 CREATE INDEX IF NOT EXISTS whatsapp_staff_inbox_time ON whatsapp_staff_inbox(staff_phone,received_at DESC);
 ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS whatsapp_backup_at TIMESTAMPTZ;
+
+-- Shopping activity is available before the first background marketing run.
+ALTER TABLE storefront_carts ADD COLUMN IF NOT EXISTS cart_hash TEXT,
+  ADD COLUMN IF NOT EXISTS checkout_clicked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS cart_hash_idx ON storefront_carts(cart_hash) WHERE cart_hash IS NOT NULL;
+ALTER TABLE abandoned_checkouts ADD COLUMN IF NOT EXISTS contact JSONB;
+CREATE TABLE IF NOT EXISTS behavior_product_views (
+      id BIGSERIAL PRIMARY KEY,
+      customer_id BIGINT REFERENCES customers(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      visitor_id TEXT,
+      product_id TEXT,
+      product_handle TEXT NOT NULL,
+      product_title TEXT NOT NULL,
+      product_url TEXT NOT NULL,
+      image_url TEXT,
+      viewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE behavior_product_views ADD COLUMN IF NOT EXISTS analytics_only BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS shopping_viewed_idx ON behavior_product_views(viewed_at DESC);
+
+-- Use only signed Shopify events for confirmation. A button click or a shared
+-- email is insufficient. Never put the raw token or recovery URL in the report.
+CREATE OR REPLACE VIEW shopping_events AS
+  SELECT DISTINCT ON (kind, external_id) e.*
+  FROM (
+    SELECT CASE WHEN topic LIKE 'orders/%' THEN 'order' ELSE 'checkout' END kind,
+      payload->>'id' external_id,
+      CASE WHEN topic LIKE 'orders/%' THEN payload->>'checkout_id' ELSE payload->>'id' END checkout_id,
+      encode(sha256(convert_to(nullif(split_part(payload->>'cart_token','?',1),''),'UTF8')),'hex') cart_hash,
+      received_at, payload
+    FROM webhook_events
+    WHERE topic IN ('checkouts/create','checkouts/update','orders/create','orders/updated')
+      AND payload->>'id' IS NOT NULL AND received_at>=now()-interval '90 days'
+  ) e ORDER BY kind,external_id,received_at DESC;
+
+CREATE OR REPLACE VIEW shopping_carts AS
+WITH events AS MATERIALIZED (SELECT * FROM shopping_events),
+checkouts AS (
+  SELECT coalesce(a.shopify_checkout_id,'gid://shopify/AbandonedCheckout/'||e.checkout_id) checkout_gid,
+    coalesce(e.checkout_id,split_part(a.shopify_checkout_id,'/',5)) checkout_id,
+    e.cart_hash,a.customer_id,coalesce(a.email,nullif(e.payload->>'email','')) email,
+    coalesce(a.contact,e.payload->'shipping_address') contact,a.customer_first_name,
+    coalesce(a.currency,e.payload->>'currency') currency,
+    coalesce(a.total_price,(e.payload->>'total_price')::numeric) total_price,
+    coalesce(a.created_at_shopify,(e.payload->>'created_at')::timestamptz,e.received_at) started,
+    greatest(a.updated_at_shopify,(e.payload->>'updated_at')::timestamptz) changed,
+    coalesce(a.completed_at,(e.payload->>'completed_at')::timestamptz) completed,
+    coalesce(a.line_items,e.payload->'line_items') items,
+    a.id IS NOT NULL imported
+  FROM abandoned_checkouts a FULL JOIN (SELECT * FROM events WHERE kind='checkout') e
+    ON a.shopify_checkout_id='gid://shopify/AbandonedCheckout/'||e.checkout_id
+), combined AS (
+  SELECT s.id cart_id, x.checkout_gid,x.checkout_id,coalesce(x.cart_hash,s.cart_hash) cart_hash,
+    coalesce(x.customer_id,CASE WHEN x.email IS NULL OR lower(x.email)=lower(s.email) THEN s.customer_id END) customer_id,
+    coalesce(x.email,s.email) email,x.contact,x.customer_first_name,
+    coalesce(x.currency,s.currency) currency,coalesce(x.total_price,s.total_price) total_price,
+    coalesce(nullif(x.items,'[]'::jsonb),s.line_items,'[]'::jsonb) items,
+    s.checkout_clicked_at, s.first_seen_at, x.started, x.completed, x.imported,
+    greatest(s.last_seen_at,s.checkout_clicked_at,x.changed,x.started,x.completed) last_at,
+    s.cart_hash IS NULL AND s.recovery_reason='CHECKOUT_STARTED' legacy
+  FROM (SELECT * FROM storefront_carts WHERE item_count>0 AND emptied_at IS NULL) s
+  FULL JOIN checkouts x ON x.cart_hash=s.cart_hash
+)
+SELECT b.*,o.payload->>'name' order_name,
+  coalesce(b.completed,(o.payload->>'created_at')::timestamptz,o.received_at) completed_at,
+  coalesce(b.started,(o.payload->>'created_at')::timestamptz,o.received_at) confirmed_at
+FROM combined b LEFT JOIN LATERAL (
+  SELECT payload,received_at FROM events e WHERE kind='order' AND (
+    (b.checkout_id IS NOT NULL AND e.checkout_id=b.checkout_id) OR
+    (b.checkout_id IS NULL AND b.cart_hash=e.cart_hash))
+  ORDER BY received_at DESC LIMIT 1
+) o ON TRUE;

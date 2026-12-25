@@ -1,3 +1,4 @@
+import {shoppingPage,recentProducts} from './shopping.mjs';
 import http from 'node:http';
 import {migrate,q} from './db.mjs';
 import {dashboard,setupPage,marketingPage} from './ui.mjs';
@@ -32,8 +33,9 @@ setInterval(async()=>{
   try{
     const abandonedRule=await automationRule('abandoned-cart');
     const reviewRule=await automationRule('post-purchase-review');
+    await syncAbandonedCheckouts({schedule:!!abandonedRule?.enabled});
     const abandoned=abandonedRule?.enabled
-      ? (await syncAbandonedCheckouts(), await processDueAbandonedEmails(50))
+      ? await processDueAbandonedEmails(50)
       : {sent:0,failed:0};
     const storefrontCarts=abandonedRule?.enabled
       ? await processDueStorefrontCartEmails(50)
@@ -67,6 +69,15 @@ setInterval(async()=>{
 let ready=false,error=null;
 try{await migrate();ready=true;}catch(e){error=e.message;console.error('Hotend Hub startup:',e.message);}
 if(ready){
+  // Smoke-test the admin queries after migrations without logging customer data.
+  setTimeout(async()=>{
+    try{
+      for(const path of ['/abandoned-carts','/customer-activity']){
+        await shoppingPage(q,new URL(path,'http://localhost'));
+      }
+      console.log('Shopping reports ready');
+    }catch(e){console.error('Shopping report startup check failed',e.code||e.name);}
+  },15000).unref();
 
   setTimeout(async()=>{
     try{
@@ -213,7 +224,7 @@ function validAdminSession(req){
 }
 
 function isAdminPath(req,url){
-  if(req.method==='GET'&&(['/','/setup','/marketing','/marketing/email-preview','/popups','/chats','/chat-settings','/tracking-admin','/customers','/reviews-admin','/automations'].includes(url.pathname)||url.pathname.startsWith('/automations/')))return true;
+  if(req.method==='GET'&&(['/','/setup','/marketing','/marketing/email-preview','/popups','/chats','/chat-settings','/tracking-admin','/abandoned-carts','/customer-activity','/customers','/reviews-admin','/automations'].includes(url.pathname)||url.pathname.startsWith('/automations/')))return true;
   if(req.method==='POST'&&(
     url.pathname.startsWith('/admin/')||
     url.pathname.startsWith('/marketing/campaign/')||
@@ -655,11 +666,23 @@ http.createServer(async(req,res)=>{
     return res.end();
   }
 
+  if(req.method==='GET'&&['/abandoned-carts','/customer-activity'].includes(url.pathname)){
+    try{return send(res,200,await shoppingPage(q,url),'text/html');}
+    catch(e){
+      console.error('Shopping report unavailable',e.code||e.name);
+      return send(res,503,'Shopping activity is temporarily unavailable. Please refresh and try again.','text/plain');
+    }
+  }
+
   if(req.method==='GET'&&url.pathname==='/customers'){
     const search=String(url.searchParams.get('q')||'');
     const customers=await listCustomers({search,limit:300});
     const selectedId=Number(url.searchParams.get('id')||0);
     const selected=selectedId?await getCustomerProfile(selectedId):null;
+    if(selected?.customer.marketing_status==='SUBSCRIBED'){
+      try{selected.products=await recentProducts(q,selected.customer.id);}
+      catch(e){console.error('Product history unavailable',e.code||e.name);}
+    }
     const stats=await customerStats();
     return send(res,200,await (await import('./ui.mjs')).customersPage({customers,selected,stats,search,csrf:crypto.createHmac('sha256',adminSessionSecret()).update('customer-unsubscribe:'+parseCookies(req).hotend_hub_admin).digest('hex'),message:url.searchParams.get('message')||''}),'text/html');
   }

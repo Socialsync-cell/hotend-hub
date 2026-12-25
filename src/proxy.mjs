@@ -1,3 +1,4 @@
+import {shoppingCustomer,signupReference} from './shopping-identity.mjs';
 import crypto from 'node:crypto';
 import {liveZappyTracking} from './zappy_tracking.mjs';
 import {liveShopifyShipment} from './shopify_tracking.mjs';
@@ -347,6 +348,7 @@ export async function proxyChat(req,url,readBody){
       started:true,
       reference:session.reference,
       subscribed:!!data.marketing_opt_in,
+      shoppingRef:chatOptIn?signupReference(customerId):null,
       messages:existingMessages
     }};
   }
@@ -470,6 +472,7 @@ export async function proxySubscribe(req,url,readBody){
   return {status:200,body:{
     ok:true,
     subscribed:true,
+    shoppingRef:signupReference(up.id),
     discount_code:codeAlreadySent||!emailResult.ok?null:(discountCode||null),
     discount_email_sent:!!emailResult.ok&&!codeAlreadySent,
     discount_already_sent:codeAlreadySent,
@@ -488,7 +491,10 @@ export async function proxyCartTrack(req,url,readBody){
   let data={};
   try{data=JSON.parse(raw||'{}')}catch{return {status:400,body:{ok:false,message:'Invalid cart data'}};}
   try{
-    const result=await recordStorefrontCart(data);
+    const customer=await shoppingCustomer(q,url,data.shoppingRef);
+    // Account recognition alone must not enrol anyone in recovery emails.
+    const result=await recordStorefrontCart({...data,email:customer?.email||null},
+      customer?.id||null,Boolean(data.shoppingRef&&!url.searchParams.get('logged_in_customer_id')&&customer?.marketing_status==='SUBSCRIBED'));
     return {status:result.ok?200:400,body:result};
   }catch(e){
     console.error('Storefront cart tracking failed:',e.message);

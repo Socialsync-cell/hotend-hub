@@ -14,11 +14,11 @@ function normalizeEmailImageUrl(value){
   return /^https:\/\//i.test(url)?url:'';
 }
 
-export async function syncAbandonedCheckouts(){
+export async function syncAbandonedCheckouts({schedule=true}={}){
   const stats={checkouts:0,scheduled:0,recovered:0};
   for await(const nodes of abandonedCheckoutPages()){
     for(const a of nodes){
-      const email=(a.customer?.email||'').trim().toLowerCase()||null;
+      const email=(a.customer?.defaultEmailAddress?.emailAddress||'').trim().toLowerCase()||null;
       let customerId=null;
       if(a.customer?.id){
         customerId=(await q(`SELECT id FROM customers WHERE shopify_customer_id=$1 LIMIT 1`,[a.customer.id])).rows[0]?.id||null;
@@ -35,38 +35,31 @@ export async function syncAbandonedCheckouts(){
       }));
       const saved=await q(`INSERT INTO abandoned_checkouts(
         shopify_checkout_id,customer_id,email,customer_first_name,recovery_url,currency,total_price,
-        completed_at,created_at_shopify,updated_at_shopify,line_items,recovered,last_synced_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,NOW())
+        completed_at,created_at_shopify,updated_at_shopify,line_items,recovered,last_synced_at,contact)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,NOW(),$13::jsonb)
         ON CONFLICT(shopify_checkout_id) DO UPDATE SET
           customer_id=EXCLUDED.customer_id,email=EXCLUDED.email,customer_first_name=EXCLUDED.customer_first_name,
           recovery_url=EXCLUDED.recovery_url,currency=EXCLUDED.currency,total_price=EXCLUDED.total_price,
           completed_at=EXCLUDED.completed_at,updated_at_shopify=EXCLUDED.updated_at_shopify,
-          line_items=EXCLUDED.line_items,recovered=EXCLUDED.recovered,last_synced_at=NOW()
+          contact=EXCLUDED.contact,line_items=EXCLUDED.line_items,recovered=EXCLUDED.recovered,last_synced_at=NOW()
         RETURNING id,recovered`,[
           a.id,customerId,email,a.customer?.firstName||null,String(a.abandonedCheckoutUrl||'')||null,
           money.currencyCode||null,num(money.amount),a.completedAt||null,a.createdAt,a.updatedAt,
-          JSON.stringify(items),!!a.completedAt
+          JSON.stringify(items),!!a.completedAt,JSON.stringify({
+            first_name:a.customer?.firstName,last_name:a.customer?.lastName,...a.shippingAddress,
+            phone:a.shippingAddress?.phone||a.customer?.defaultPhoneNumber?.phoneNumber
+          })
         ]);
       const checkoutId=saved.rows[0].id;
       stats.checkouts++;
 
-      if(email){
-        const carts=(await q(`UPDATE storefront_carts
-          SET recovered=TRUE,recovery_reason='CHECKOUT_STARTED',updated_at=NOW()
-          WHERE recovered=FALSE AND LOWER(email)=LOWER($1)
-          RETURNING id`,[email])).rows;
-        for(const cart of carts){
-          await q(`UPDATE storefront_cart_steps
-            SET status='CANCELLED',cancelled_at=NOW()
-            WHERE storefront_cart_id=$1 AND status='PENDING'`,[cart.id]);
-        }
-      }
       if(a.completedAt){
         await q(`UPDATE abandoned_checkout_steps SET status='CANCELLED',cancelled_at=NOW()
           WHERE abandoned_checkout_id=$1 AND status='PENDING'`,[checkoutId]);
         stats.recovered++;
         continue;
       }
+      if(!schedule)continue;
       const created=new Date(a.createdAt);
       const rule=await automationRule('abandoned-cart');
       const configured=Array.isArray(rule?.config?.delays_days)?rule.config.delays_days:[1,5,10];
@@ -81,6 +74,15 @@ export async function syncAbandonedCheckouts(){
       }
     }
   }
+  // Cancel reminders only for an exact match. Prior purchases on the
+  // same email must not close an unrelated cart.
+  await q(`WITH matched AS (
+    UPDATE storefront_carts SET recovered=TRUE,recovery_reason='CHECKOUT_STARTED',updated_at=NOW()
+    WHERE NOT recovered AND cart_hash IS NOT NULL AND cart_hash IN
+      (SELECT cart_hash FROM shopping_events WHERE kind IN ('checkout','order'))
+    RETURNING id)
+    UPDATE storefront_cart_steps SET status='CANCELLED',cancelled_at=NOW()
+    WHERE storefront_cart_id IN (SELECT id FROM matched) AND status='PENDING'`);
   return stats;
 }
 
@@ -144,6 +146,8 @@ export async function processDueAbandonedEmails(limit=25){
     JOIN abandoned_checkouts a ON a.id=s.abandoned_checkout_id
     LEFT JOIN customers c ON c.id=a.customer_id
     WHERE s.status='PENDING' AND s.due_at<=NOW() AND a.recovered=FALSE
+    AND NOT EXISTS (SELECT 1 FROM shopping_events e WHERE e.kind='order'
+      AND e.checkout_id=split_part(a.shopify_checkout_id,'/',5))
     ORDER BY s.due_at ASC LIMIT $1`,[Math.max(1,Math.min(100,Number(limit)||25))])).rows;
   const out={checked:due.length,sent:0,skipped:0,failed:0};
   for(const row of due){
@@ -193,7 +197,7 @@ export async function processDueAbandonedEmails(limit=25){
   return out;
 }
 
-export async function recordStorefrontCart(data={}){
+export async function recordStorefrontCart(data={},customerId=null,allowReminder=false){
   const visitorId=String(data.visitor_id||'').trim().slice(0,120);
   if(!visitorId)return {ok:false,message:'visitor_id required'};
 
@@ -202,24 +206,27 @@ export async function recordStorefrontCart(data={}){
   const totalPrice=Math.max(0,Number(data.total_price||0));
   const itemCount=Math.max(0,Number(data.item_count||0));
   const items=Array.isArray(data.line_items)?data.line_items.slice(0,100):[];
-  const cartUrl=String(data.cart_url||'https://hotend.co.nz/cart').trim().slice(0,1000);
+  const cartUrl='https://hotend.co.nz/cart';
 
-  let customerId=null;
-  if(email){
-    customerId=(await q(`SELECT id FROM customers WHERE LOWER(email)=LOWER($1) LIMIT 1`,[email])).rows[0]?.id||null;
+  const hash=/^[a-f0-9]{64}$/.test(data.cartHash)?data.cartHash:null;
+  if(data.checkoutClick===true){
+    await q(`UPDATE storefront_carts SET checkout_clicked_at=NOW()
+      WHERE visitor_id=$1 AND cart_hash=$2 AND item_count>0`,[visitorId,hash]);
+    return {ok:true};
   }
 
   const saved=(await q(`INSERT INTO storefront_carts(
       visitor_id,customer_id,email,currency,total_price,item_count,line_items,cart_url,
-      first_seen_at,last_seen_at,emptied_at,recovered,recovery_reason,updated_at)
+      first_seen_at,last_seen_at,emptied_at,recovered,recovery_reason,updated_at,cart_hash)
     VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,NOW(),NOW(),
       CASE WHEN $6=0 THEN NOW() ELSE NULL END,
       CASE WHEN $6=0 THEN TRUE ELSE FALSE END,
       CASE WHEN $6=0 THEN 'CART_EMPTIED' ELSE NULL END,
-      NOW())
+      NOW(),$9)
     ON CONFLICT(visitor_id) DO UPDATE SET
-      customer_id=COALESCE(EXCLUDED.customer_id,storefront_carts.customer_id),
-      email=COALESCE(EXCLUDED.email,storefront_carts.email),
+      customer_id=EXCLUDED.customer_id,email=EXCLUDED.email,cart_hash=EXCLUDED.cart_hash,
+      checkout_clicked_at=CASE WHEN EXCLUDED.cart_hash=storefront_carts.cart_hash AND EXCLUDED.item_count>0
+        THEN storefront_carts.checkout_clicked_at END,
       currency=EXCLUDED.currency,
       total_price=EXCLUDED.total_price,
       item_count=EXCLUDED.item_count,
@@ -231,7 +238,7 @@ export async function recordStorefrontCart(data={}){
       recovery_reason=CASE WHEN EXCLUDED.item_count=0 THEN 'CART_EMPTIED' ELSE NULL END,
       updated_at=NOW()
     RETURNING *`,[
-      visitorId,customerId,email,currency,totalPrice,itemCount,JSON.stringify(items),cartUrl
+      visitorId,customerId,email,currency,totalPrice,itemCount,JSON.stringify(items),cartUrl,hash
     ])).rows[0];
 
   if(itemCount===0){
@@ -246,7 +253,7 @@ export async function recordStorefrontCart(data={}){
   const configured=Array.isArray(rule?.config?.delays_days)?rule.config.delays_days:[1,5,10];
   const delays=configured.slice(0,3).map((x,i)=>[i+1,Math.max(0,Number(x)||0)]);
 
-  if(saved.email){
+  if(saved.email&&allowReminder){
     for(const [step,days] of delays){
       const due=new Date(Date.now()+idleMinutes*60000+days*86400000);
       await q(`INSERT INTO storefront_cart_steps(storefront_cart_id,step_number,due_at)
@@ -267,8 +274,12 @@ export async function processDueStorefrontCartEmails(limit=25){
     LEFT JOIN customers cu ON cu.id=c.customer_id
     WHERE s.status='PENDING'
       AND s.due_at<=NOW()
-      AND c.recovered=FALSE
+      AND c.recovered=FALSE AND lower(c.email)=lower(cu.email)
       AND c.item_count>0
+      AND NOT EXISTS(SELECT 1 FROM shopping_events e WHERE e.cart_hash=c.cart_hash)
+      AND NOT EXISTS(SELECT 1 FROM abandoned_checkouts a WHERE lower(a.email)=lower(c.email)
+        AND a.created_at_shopify>=c.first_seen_at AND (c.cart_hash IS NULL OR NOT EXISTS
+          (SELECT 1 FROM shopping_events e WHERE e.kind='checkout' AND e.checkout_id=split_part(a.shopify_checkout_id,'/',5) AND e.cart_hash IS NOT NULL)))
     ORDER BY s.due_at ASC
     LIMIT $1`,[Math.max(1,Math.min(100,Number(limit)||25))])).rows;
 

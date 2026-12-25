@@ -1,3 +1,4 @@
+import {shoppingCustomer} from './shopping-identity.mjs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 
@@ -96,45 +97,42 @@ async function ensureBehaviorSchema(){
   try{await schemaPromise;}catch(e){schemaPromise=null;throw e;}
 }
 
-async function recordProductView(data){
+async function recordProductView(data,url){
   await ensureBehaviorSchema();
   const {q}=await import('./db.mjs');
-  const email=String(data.email||'').trim().toLowerCase();
+  const customer=await shoppingCustomer(q,url,data.shoppingRef);
+  if(!customer?.email||customer.marketing_status!=='SUBSCRIBED')return {ok:true};
+  const email=customer.email;
   const handle=String(data.product_handle||'').trim();
-  const title=String(data.product_title||'').trim();
-  const productUrl=String(data.product_url||'').trim();
-  if(!email||!email.includes('@')||!handle||!title||!productUrl){
-    return {ok:false,message:'Missing product view details'};
-  }
-
-  const customer=(await q(`SELECT id,email,first_name,marketing_status
-    FROM customers WHERE LOWER(email)=LOWER($1) LIMIT 1`,[email])).rows[0];
-  if(!customer||customer.marketing_status!=='SUBSCRIBED'){
-    return {ok:true,tracked:false,reason:'marketing_consent_required'};
-  }
+  const title=String(data.product_title||'').trim().slice(0,300);
+  if(!/^[a-zA-Z0-9_-]{1,255}$/.test(handle)||!title)return {ok:false};
+  const productUrl='https://hotend.co.nz/products/'+handle;
+  data.image_url=/^https:\/\/(?:cdn\.shopify\.com|(?:www\.)?hotend\.co\.nz)\//i.test(data.image_url)?String(data.image_url).slice(0,1500):'';
+  const analyticsOnly=!!url.searchParams.get('logged_in_customer_id')||data.onSignup===true;
 
   const recent=(await q(`SELECT id FROM behavior_product_views
-    WHERE LOWER(email)=LOWER($1) AND product_handle=$2
+    WHERE customer_id=$1 AND product_handle=$2
       AND viewed_at>=NOW()-INTERVAL '30 minutes'
-    ORDER BY viewed_at DESC LIMIT 1`,[email,handle])).rows[0];
+    ORDER BY viewed_at DESC LIMIT 1`,[customer.id,handle])).rows[0];
 
   if(recent){
     await q(`UPDATE behavior_product_views SET
-      product_title=$2,product_url=$3,image_url=$4,product_id=$5,visitor_id=$6,viewed_at=NOW()
+      product_title=$2,product_url=$3,image_url=$4,product_id=$5,visitor_id=$6,viewed_at=NOW(),analytics_only=analytics_only AND $7
       WHERE id=$1`,[
       recent.id,title,productUrl,String(data.image_url||'').trim()||null,
-      String(data.product_id||'').trim()||null,String(data.visitor_id||'').trim()||null
+      String(data.product_id||'').trim()||null,String(data.visitor_id||'').trim()||null,analyticsOnly
     ]);
   }else{
     await q(`INSERT INTO behavior_product_views(
-      customer_id,email,visitor_id,product_id,product_handle,product_title,product_url,image_url,viewed_at)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW())`,[
+      customer_id,email,visitor_id,product_id,product_handle,product_title,product_url,image_url,viewed_at,analytics_only)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9)`,[
       customer.id,email,String(data.visitor_id||'').trim()||null,
       String(data.product_id||'').trim()||null,handle,title,productUrl,
-      String(data.image_url||'').trim()||null
+      String(data.image_url||'').trim()||null,analyticsOnly
     ]);
   }
 
+  if(analyticsOnly)return {ok:true};
   const rule=(await q(`SELECT enabled,config FROM automation_rules WHERE key='recently-viewed' LIMIT 1`)).rows[0];
   if(!rule?.enabled)return {ok:true,tracked:true,scheduled:false};
   const delayHours=Math.max(1,Math.min(168,Number(rule.config?.delay_hours||6)));
@@ -183,6 +181,7 @@ async function processBehavioralFollowups(limit=30){
     const {q}=await import('./db.mjs');
     const {sendEmail,wrapHotendEmail}=await import('./email.mjs');
     const rule=(await q(`SELECT enabled,config FROM automation_rules WHERE key='recently-viewed' LIMIT 1`)).rows[0];
+    await q(`DELETE FROM behavior_product_views WHERE viewed_at<NOW()-INTERVAL '30 days'`);
     if(!rule?.enabled)return {checked:0,sent:0,skipped:0};
 
     const config=rule.config||{};
@@ -219,7 +218,7 @@ async function processBehavioralFollowups(limit=30){
       const products=(await q(`SELECT DISTINCT ON (product_handle)
           product_handle,product_title,product_url,image_url,viewed_at
         FROM behavior_product_views
-        WHERE LOWER(email)=LOWER($1)
+        WHERE LOWER(email)=LOWER($1) AND NOT analytics_only
           AND viewed_at>=NOW()-($2::text||' days')::interval
         ORDER BY product_handle,viewed_at DESC`,[row.email,String(lookbackDays)])).rows
         .sort((a,b)=>new Date(b.viewed_at)-new Date(a.viewed_at))
@@ -267,7 +266,6 @@ async function processBehavioralFollowups(limit=30){
       }
     }
 
-    await q(`DELETE FROM behavior_product_views WHERE viewed_at<NOW()-INTERVAL '30 days'`);
     await q(`DELETE FROM behavior_followups WHERE status<>'PENDING' AND updated_at<NOW()-INTERVAL '90 days'`);
     return out;
   }catch(e){
@@ -275,37 +273,6 @@ async function processBehavioralFollowups(limit=30){
     return {checked:0,sent:0,failed:1,error:e.message};
   }
 }
-
-const behaviorClient=`;(function(){
-  try{
-    if(!location.pathname.startsWith('/products/'))return;
-    var email='';
-    try{email=String(localStorage.getItem('hh_known_email')||sessionStorage.getItem('hh_chat_email')||'').trim().toLowerCase();}catch(e){}
-    if(!email||email.indexOf('@')<1)return;
-    var visitor='';
-    try{
-      visitor=localStorage.getItem('hh_behavior_visitor')||localStorage.getItem('hh_cart_visitor_id')||'';
-      if(!visitor){visitor='HHV-'+Date.now().toString(36).toUpperCase()+'-'+Math.random().toString(36).slice(2,9).toUpperCase();localStorage.setItem('hh_behavior_visitor',visitor);}
-    }catch(e){}
-    var handle=(location.pathname.split('/products/')[1]||'').split(/[?#/]/)[0];
-    if(!handle)return;
-    fetch('/products/'+encodeURIComponent(handle)+'.js',{credentials:'same-origin',cache:'no-store'})
-      .then(function(r){return r.ok?r.json():null;})
-      .then(function(p){
-        if(!p)return;
-        var img=p.featured_image||'';
-        if(img&&typeof img==='object')img=img.url||img.src||'';
-        img=String(img||'').trim();
-        if(img.indexOf('//')===0)img='https:'+img;
-        else if(img.charAt(0)==='/')img=location.origin+img;
-        else if(img.slice(0,7).toLowerCase()==='http://')img=img.replace(/^http:/i,'https:');
-        return fetch('/apps/hotend-hub/behavior',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-          visitor_id:visitor,email:email,product_id:String(p.id||''),product_handle:handle,
-          product_title:String(p.title||document.title||'Product'),product_url:location.origin+'/products/'+handle,image_url:String(img||'')
-        }),keepalive:true});
-      }).catch(function(){});
-  }catch(e){}
-})();`;
 
 http.createServer=function(...args){
   const handler=typeof args[0]==='function'?args[0]:null;
@@ -322,25 +289,14 @@ http.createServer=function(...args){
         const raw=await readBody(req);
         let data={};
         try{data=JSON.parse(raw||'{}');}catch{return sendJson(res,400,{ok:false,message:'Invalid JSON'});}
-        const result=await recordProductView(data);
-        return sendJson(res,result.ok?200:400,result);
+        const result=await recordProductView(data,url);
+        return sendJson(res,result.ok?200:400,{ok:result.ok});
       }catch(e){
         console.error('Behavior event failed:',e.message);
         return sendJson(res,500,{ok:false,message:'Unable to record product view'});
       }
     }
 
-    if(url.pathname==='/assets/hotend-hub.js'){
-      const end=res.end.bind(res);
-      res.end=(chunk,encoding,callback)=>{
-        res.end=end;
-        try{
-          if(typeof chunk==='string')chunk=chunk+'\n'+behaviorClient;
-          else if(Buffer.isBuffer(chunk))chunk=Buffer.concat([chunk,Buffer.from('\n'+behaviorClient)]);
-        }catch(e){}
-        return end(chunk,encoding,callback);
-      };
-    }
     return handler(req,res);
   };
 

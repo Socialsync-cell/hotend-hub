@@ -245,24 +245,33 @@ export async function* abandonedCheckoutPages(){
   let after=null;
   do{
     const data=await gql(`query Abandoned($after:String){
-      abandonedCheckouts(first:50,after:$after,reverse:true){
+      abandonedCheckouts(first:10,after:$after,reverse:true){
         pageInfo{hasNextPage endCursor}
         nodes{
           id abandonedCheckoutUrl completedAt createdAt updatedAt
-          customer{id firstName lastName email}
+          customer{id firstName lastName defaultEmailAddress{emailAddress} defaultPhoneNumber{phoneNumber}} shippingAddress{first_name:firstName last_name:lastName company address1 address2 city province zip country phone}
           totalPriceSet{shopMoney{amount currencyCode}}
           lineItems(first:100){
             nodes{
               id title variantTitle sku quantity
-              product{id featuredImage{url altText}}
-              variant{id image{url altText}}
+              product{id featuredMedia{preview{image{url}}}}
+              variant{id media(first:1){nodes{preview{image{url}}}}}
               originalUnitPriceSet{shopMoney{amount currencyCode}}
             }
           }
         }
       }
     }`,{after});
-    yield data.abandonedCheckouts.nodes||[];
+    const nodes=data.abandonedCheckouts.nodes||[];
+    // Keep both the checkout importer and the existing email image backfill
+    // on the same shape while requesting current Shopify media fields.
+    for(const checkout of nodes){
+      for(const line of checkout.lineItems?.nodes||[]){
+        if(line.variant)line.variant.image=line.variant.media?.nodes?.[0]?.preview?.image;
+        if(line.product)line.product.featuredImage=line.product.featuredMedia?.preview?.image;
+      }
+    }
+    yield nodes;
     after=data.abandonedCheckouts.pageInfo.hasNextPage?data.abandonedCheckouts.pageInfo.endCursor:null;
   }while(after);
 }
