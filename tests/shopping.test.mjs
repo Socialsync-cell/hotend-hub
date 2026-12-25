@@ -56,7 +56,29 @@ test('shopping reports distinguish carts, checkouts and orders, and filter visit
   assert.match(await render('/abandoned-carts?stage=complete'),/#1001/);
   assert.doesNotMatch(await render('/abandoned-carts'),/PLA Red/);
   assert.match(await render('/abandoned-carts'),/TEST-two/);
+  await db.exec(`INSERT INTO behavior_product_views(customer_id,email,product_title,product_handle,product_url,viewed_at)
+    SELECT 1,'demo@example.org','PETG '||g,'petg-'||g,'',now()-g*interval '1 hour' FROM generate_series(1,28) g;
+    INSERT INTO behavior_product_views(customer_id,email,product_title,product_handle,product_url,viewed_at)
+    VALUES (1,'demo@example.org','PLA Blue','pla-blue','',now()-interval '2 days');
+    INSERT INTO customers(email,first_name,marketing_status)
+    SELECT 'test'||g||'@example.org','Demo','SUBSCRIBED' FROM generate_series(1,25) g;
+    INSERT INTO behavior_product_views(customer_id,email,product_title,product_handle,product_url,viewed_at)
+    SELECT id,email,'Other product','other','',now()-interval '1 day' FROM customers WHERE id>2;`);
   const views=await render('/customer-activity?q=blue');
+  assert.match(views,/29 products · 30 visits/);
+  assert.equal(views.match(/View carts →/g).length,1);
+  assert.equal(views.match(/PLA Blue/g).length,1);
+  assert.match(views,/PETG 28/);
+  assert.match(views,/2 visits · See times/);
+  assert.ok(views.indexOf('PLA Blue')<views.indexOf('PETG 1'));
+  assert.doesNotMatch(views,/Other product/);
+  const first=await render('/customer-activity');
+  assert.match(first,/1–25 of 26 customers/);
+  assert.equal(first.match(/View carts →/g).length,25);
+  const second=await render('/customer-activity?page=2');
+  assert.match(second,/26–26 of 26 customers/);
+  assert.doesNotMatch(second,/PLA Blue|PETG 28/);
+  assert.doesNotMatch(await render('/customer-activity?customer=1'),/Other product/);
   assert.match(views,/PLA Blue/);
   assert.doesNotMatch(await render('/customer-activity'),/Too old|Private|javascript:/);
   assert.match(await recentProducts(q,1),/PLA Blue/);
