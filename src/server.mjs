@@ -1,3 +1,4 @@
+import {cancelExcludedRecovery} from './cart_safety.mjs';
 import {shoppingPage,recentProducts} from './shopping.mjs';
 import http from 'node:http';
 import {migrate,q} from './db.mjs';
@@ -69,6 +70,8 @@ setInterval(async()=>{
 let ready=false,error=null;
 try{await migrate();ready=true;}catch(e){error=e.message;console.error('Hotend Hub startup:',e.message);}
 if(ready){
+  cancelExcludedRecovery(q).then(count=>console.log('Cart recovery exclusions applied',count))
+    .catch(e=>console.error('Cart recovery exclusion check failed',e.code||e.name));
   // Smoke-test the admin queries after migrations without logging customer data.
   setTimeout(async()=>{
     try{

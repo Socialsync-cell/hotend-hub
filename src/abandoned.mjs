@@ -1,3 +1,4 @@
+import {recoveryBlocklist,recoveryExcluded,cancelExcludedRecovery} from './cart_safety.mjs';
 import {q} from './db.mjs';
 import {abandonedCheckoutPages} from './shopify.mjs';
 import {sendEmail,brandEmailHeader,wrapHotendEmail} from './email.mjs';
@@ -16,6 +17,7 @@ function normalizeEmailImageUrl(value){
 
 export async function syncAbandonedCheckouts({schedule=true}={}){
   const stats={checkouts:0,scheduled:0,recovered:0};
+  const excluded=await recoveryBlocklist(q);
   for await(const nodes of abandonedCheckoutPages()){
     for(const a of nodes){
       const email=(a.customer?.defaultEmailAddress?.emailAddress||'').trim().toLowerCase()||null;
@@ -59,7 +61,7 @@ export async function syncAbandonedCheckouts({schedule=true}={}){
         stats.recovered++;
         continue;
       }
-      if(!schedule)continue;
+      if(!schedule||excluded(customerId,email))continue;
       const created=new Date(a.createdAt);
       const rule=await automationRule('abandoned-cart');
       const configured=Array.isArray(rule?.config?.delays_days)?rule.config.delays_days:[1,5,10];
@@ -74,7 +76,8 @@ export async function syncAbandonedCheckouts({schedule=true}={}){
       }
     }
   }
-  // Cancel reminders only for an exact match. Prior purchases on the
+  await cancelExcludedRecovery(q);
+  // Match cart completion only on the exact cart hash. Prior purchases on the
   // same email must not close an unrelated cart.
   await q(`WITH matched AS (
     UPDATE storefront_carts SET recovered=TRUE,recovery_reason='CHECKOUT_STARTED',updated_at=NOW()
@@ -175,6 +178,12 @@ export async function processDueAbandonedEmails(limit=25){
         step:String(step)
       }
     });
+    // Check again after rendering in case the tag changed since scheduling.
+    if(await recoveryExcluded(q,row.customer_id,row.email)){
+      await q("UPDATE abandoned_checkout_steps SET status='CANCELLED',cancelled_at=NOW() WHERE id=$1 AND status='PENDING'",[row.step_id]);
+      out.skipped++;
+      continue;
+    }
     const result=await sendEmail({
       customerId:row.customer_id_resolved||row.customer_id||null,
       emailType:`ABANDONED_CHECKOUT_${row.step_number}`,
@@ -253,7 +262,7 @@ export async function recordStorefrontCart(data={},customerId=null,allowReminder
   const configured=Array.isArray(rule?.config?.delays_days)?rule.config.delays_days:[1,5,10];
   const delays=configured.slice(0,3).map((x,i)=>[i+1,Math.max(0,Number(x)||0)]);
 
-  if(saved.email&&allowReminder){
+  if(saved.email&&allowReminder&&!(await recoveryExcluded(q,saved.customer_id,saved.email))){
     for(const [step,days] of delays){
       const due=new Date(Date.now()+idleMinutes*60000+days*86400000);
       await q(`INSERT INTO storefront_cart_steps(storefront_cart_id,step_number,due_at)
@@ -310,6 +319,12 @@ export async function processDueStorefrontCartEmails(limit=25){
       }
     });
 
+    // Check again after rendering in case the tag changed since scheduling.
+    if(await recoveryExcluded(q,row.customer_id,row.email)){
+      await q("UPDATE storefront_cart_steps SET status='CANCELLED',cancelled_at=NOW() WHERE id=$1 AND status='PENDING'",[row.step_id]);
+      out.skipped++;
+      continue;
+    }
     const result=await sendEmail({
       customerId:row.customer_id_resolved||row.customer_id||null,
       emailType:`ABANDONED_CART_${step}`,

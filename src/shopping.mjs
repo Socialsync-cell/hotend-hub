@@ -1,9 +1,10 @@
+import {riskCtes,riskReasons,exclusionTag} from './cart_safety.mjs';
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clock=new Intl.DateTimeFormat('en-NZ',{dateStyle:'medium',timeStyle:'short',timeZone:'Pacific/Auckland'});
 const stamp=v=>v?clock.format(new Date(v)):'—';
 const amount=(v,c)=>v==null?'—':esc(c||'NZD')+' '+Number(v).toFixed(2);
 const size=25;
-const filters={abandoned:'Abandoned',cart:'Cart only',clicked:'Checkout clicked',started:'Checkout confirmed',active:'Active',complete:'Completed',unknown:'Unlinked',all:'All'};
+const filters={abandoned:'Abandoned',suspicious:'Suspicious',cart:'Cart only',clicked:'Checkout clicked',started:'Checkout confirmed',active:'Active',complete:'Completed',unknown:'Unlinked',all:'All'};
 const profileFields='c.id profile_id,c.first_name,c.last_name,c.phone,c.shopify_customer_id,c.marketing_status,c.total_orders,c.total_spent,c.tags';
 const cartQuery=`WITH records AS (
  SELECT b.*,${profileFields},coalesce(b.email,c.email) display_email,
@@ -16,9 +17,16 @@ const cartQuery=`WITH records AS (
  FROM shopping_carts b LEFT JOIN customers c ON c.id=b.customer_id
    OR (b.customer_id IS NULL AND c.email=lower(b.email))
  WHERE ($1::bigint IS NULL OR c.id=$1)
+), ${riskCtes}, assessed AS (
+  SELECT r.*,s.pair_days,s.simultaneous,s.burst,
+    coalesce('${exclusionTag}'=ANY(r.tags),false) AS excluded,
+    coalesce('Suspicious'=ANY(r.tags),false) AS manual_flag,
+    s.shopper IS NOT NULL AS detected
+  FROM records r LEFT JOIN signals s ON s.shopper=lower(btrim(r.display_email))
+    AND r.stage='started'
 )
-SELECT *,count(*) OVER() AS matches FROM records
- WHERE ($3='all' OR stage=$3 OR ($3='abandoned' AND stage IN ('cart','clicked','started')))
+SELECT *,count(*) OVER() AS matches FROM assessed
+ WHERE ($3='all' OR ($3='suspicious' AND stage IN ('started','cart','clicked') AND (detected OR manual_flag)) OR stage=$3 OR ($3='abandoned' AND stage IN ('cart','clicked','started')))
  AND ($2='' OR strpos(lower(concat_ws(' ',first_name,last_name,phone,display_email,contact::text,items::text,order_name)),$2)>0)
  ORDER BY greatest(completed_at,last_at) DESC,cart_id DESC,checkout_id DESC LIMIT 25 OFFSET $4`;
 
@@ -80,6 +88,8 @@ function lineItem(x,currency){
     <small>${esc(extra.join(' · '))}</small></div><div class="price">${Number(x.quantity)} × ${amount(x.unitPrice??x.price,currency)}</div></div>`;
 }
 function cart(r){
+  const reasons=riskReasons(r);
+  const risk=r.manual_flag?'Suspicious':r.detected?'Possible bot':'';
   const address=r.contact||{};
   const location=[address.company,address.address1,address.address2,address.city,address.province,address.zip,address.country].filter(Boolean).join(', ');
   const lines=Array.isArray(r.items)?r.items:[];
@@ -88,7 +98,9 @@ function cart(r){
   const label={cart:'Abandoned cart',started:'Abandoned checkout',clicked:'Abandoned cart'}[r.stage]||filters[r.stage];
   return `<details class="row">
     <summary><div class="grid">${person(r)}
-      <div><b class="badge ${r.stage}">${label}</b><small>${checkout}</small></div>
+      <div><b class="badge ${r.stage}">${label}</b><small>${checkout}</small>
+        ${risk?'<small><b class="badge risk">'+risk+'</b></small>':''}
+        ${r.excluded?'<small class="excluded">Recovery excluded</small>':''}</div>
       <div><strong>${amount(r.total_price,r.currency)}</strong><small>${n} item${n===1?'':'s'} · ${esc(lines[0]?.title)}${lines.length>1?' +'+(lines.length-1):''}</small></div>
       <div>${stamp(r.completed_at||r.last_at)}<small class="expand">Details</small></div>
     </div></summary>
@@ -98,6 +110,10 @@ function cart(r){
         ${r.profile_id?`<p>${esc(r.marketing_status)} · ${Number(r.total_orders)} orders · NZD ${Number(r.total_spent).toFixed(2)} spent</p>
           <small>${esc([r.shopify_customer_id,...(r.tags||[])].filter(Boolean).join(' · '))}</small>
           <a href="/customer-activity?customer=${r.profile_id}">Product history →</a>`:''}
+        ${risk||r.excluded?`<h3>Review</h3>
+          ${r.manual_flag?'<small>Flagged in Shopify</small>':''}
+          ${reasons.map(reason=>'<small>'+esc(reason)+'</small>').join('')}
+          <small>${r.excluded?'Excluded from cart and checkout reminders.':'Automatic flags do not block reminders.'}</small>`:''}
         <h3>Checkout</h3>${checkout}
         ${r.first_seen_at?`<small>Cart first seen ${stamp(r.first_seen_at)}</small>`:''}
         ${r.checkout_clicked_at?`<small>Clicked ${stamp(r.checkout_clicked_at)}</small>`:''}
@@ -150,6 +166,7 @@ export async function shoppingPage(q,url){
     <button>Search</button><a href="${url.pathname}">Reset</a></form>
   ${customer?`<p>Showing one customer · <a href="/customers?id=${customer}">Back to profile</a></p>`:''}
   ${views?'':`<nav class="filters">${Object.entries(filters).map(([key,label])=>`<a ${filter===key?'aria-current="page"':''} href="${link(1,key)}">${label}</a>`).join('')}</nav>`}
+  ${!views&&filter==='suspicious'?`<p>Open carts flagged in Shopify or by repeated matching checkouts over the last 120 days. Expand a row to see why. To stop reminders, add the Shopify customer tag <strong>${exclusionTag}</strong>.</p>`:''}
   <p>${views&&total===1?'1 customer':total?`${offset+1}–${offset+rows.length} of ${total} ${views?'customers':'records'}`:'No matching records.'}</p>
   ${views?'':'<div class="grid heads"><b>Customer</b><b>Status / checkout</b><b>Total / products</b><b>Last activity</b></div>'}
   ${rows.map(views?activity:cart).join('')}
@@ -177,6 +194,6 @@ input{flex:1;min-width:130px;max-width:550px}button,[aria-current].active,.filte
 .inside{grid-template-columns:1fr 1.5fr;border-top:1px solid #e9edef;align-items:start;padding-top:0}
 .heads{font-size:12px;padding-block:6px}summary{display:block;cursor:pointer}summary::-webkit-details-marker{display:none}
 .expand{color:#075e73;font-weight:650}.expand:after{content:' ＋'}[open] .expand:after{content:' −'}
-.badge{display:inline-block;background:#fff1ce;color:#74460b;font-size:12px;border-radius:20px;padding:4px 9px}.started{background:#fde5e1;color:#903828}.complete{background:#dff5ea;color:#116247}.active,.unknown{background:#edf3fa;color:#365675}
+.badge{display:inline-block;background:#fff1ce;color:#74460b;font-size:12px;border-radius:20px;padding:4px 9px}.risk{background:#fff0e4;color:#853008}.excluded{color:#7d271c;font-weight:650}.started{background:#fde5e1;color:#903828}.complete{background:#dff5ea;color:#116247}.active,.unknown{background:#edf3fa;color:#365675}
 .product img{object-fit:contain;border-radius:6px}.inside .product{border-bottom:1px solid #edf0f4;padding:10px 0}.price{margin-left:auto;white-space:nowrap;font-size:13px}
 .pages{margin-top:24px}@media(max-width:760px){.grid{grid-template-columns:1fr 1fr;gap:12px}.heads{display:none}.inside,.products{grid-template-columns:1fr}.products .product:nth-child(even){border-left:0}.customer-head,.products .product{padding:12px 14px}.actions{width:100%;gap:6px}header nav{font-size:13px;gap:10px}.product{gap:9px;flex-wrap:wrap}main{padding:20px 12px}form{gap:8px}input{width:50%}.price{margin:0}}`;
